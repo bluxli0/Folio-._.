@@ -30,6 +30,37 @@ export function slugifyFilename(raw: string, fallback = 'folio-export'): string 
   return clean || fallback;
 }
 
+interface ExportAttachmentRef {
+  dbFileId?: string;
+  storage: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  sha256?: string;
+  workspacePath?: string;
+  dbUrl?: string;
+  url?: string;
+}
+
+function buildExportAttachmentRef(
+  att: NonNullable<ChatMessage['attachments']>[number]
+): ExportAttachmentRef {
+  return {
+    ...(att.dbFileId ? { dbFileId: att.dbFileId } : {}),
+    storage: att.dbFileId ? 'folio-db' : att.storage || (att.workspacePath ? 'workspace' : 'reference'),
+    name: att.name,
+    mimeType: att.mimeType,
+    size: att.size,
+    ...(att.sha256 ? { sha256: att.sha256 } : {}),
+    ...(att.workspacePath ? { workspacePath: att.workspacePath } : {}),
+    ...(att.dbFileId
+      ? { dbUrl: `/api/db/files/${encodeURIComponent(att.dbFileId)}/content` }
+      : att.linkUrl
+      ? { url: att.linkUrl }
+      : {}),
+  };
+}
+
 export function messageToXml(m: ChatMessage): string {
   const body = m.censored ? '[Censored]' : m.text || m.error || '';
   const attrs = [
@@ -37,23 +68,29 @@ export function messageToXml(m: ChatMessage): string {
     `role="${escapeXml(m.role)}"`,
     `createdAt="${new Date(m.createdAt).toISOString()}"`,
     m.modelId ? `model="${escapeXml(m.modelId)}"` : '',
-    typeof m.durationMs === 'number' ? `durationMs="${m.durationMs}"` : '',
     m.pinned ? `pinned="true"` : '',
   ]
     .filter(Boolean)
     .join(' ');
 
   const lines = [`  <message ${attrs}>`];
-  if (m.thoughts) {
-    lines.push(`    <thoughts>${escapeXml(m.thoughts)}</thoughts>`);
-  }
   lines.push(`    <body>${escapeXml(body)}</body>`);
   if (m.attachments && m.attachments.length > 0) {
     lines.push('    <attachments>');
     for (const att of m.attachments) {
-      lines.push(
-        `      <attachment name="${escapeXml(att.name)}" mimeType="${escapeXml(att.mimeType)}" size="${att.size}" />`
-      );
+      const ref = buildExportAttachmentRef(att);
+      const attAttrs = [
+        ref.dbFileId ? `dbFileId="${escapeXml(ref.dbFileId)}"` : '',
+        `storage="${escapeXml(ref.storage)}"`,
+        `name="${escapeXml(ref.name)}"`,
+        `mimeType="${escapeXml(ref.mimeType)}"`,
+        `size="${ref.size}"`,
+        ref.sha256 ? `sha256="${escapeXml(ref.sha256)}"` : '',
+        ref.dbUrl ? `dbUrl="${escapeXml(ref.dbUrl)}"` : ref.url ? `url="${escapeXml(ref.url)}"` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      lines.push(`      <attachment ${attAttrs} />`);
     }
     lines.push('    </attachments>');
   }
@@ -63,22 +100,18 @@ export function messageToXml(m: ChatMessage): string {
 
 export function exportMessageAsJson(m: ChatMessage) {
   const payload = {
-    schema: 'folio.message/v1',
+    schema: 'folio.message/v2',
     exportedAt: new Date().toISOString(),
     message: {
       id: m.id,
       role: m.role,
-      modelId: m.modelId,
+      ...(m.modelId ? { modelId: m.modelId } : {}),
       createdAt: new Date(m.createdAt).toISOString(),
-      durationMs: m.durationMs,
-      pinned: Boolean(m.pinned),
+      ...(m.pinned ? { pinned: true } : {}),
       text: m.censored ? '[Censored]' : m.text,
-      thoughts: m.thoughts,
-      attachments: m.attachments?.map((a) => ({
-        name: a.name,
-        mimeType: a.mimeType,
-        size: a.size,
-      })),
+      ...(m.attachments && m.attachments.length > 0
+        ? { attachments: m.attachments.map(buildExportAttachmentRef) }
+        : {}),
     },
   };
   triggerTextDownload(
@@ -91,7 +124,7 @@ export function exportMessageAsJson(m: ChatMessage) {
 export function exportMessageAsXml(m: ChatMessage) {
   const xml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    '<folioExport schema="folio.message/v1" version="4.1-zero">',
+    '<folioExport schema="folio.message/v2">',
     messageToXml(m),
     '</folioExport>',
   ].join('\n');
@@ -115,9 +148,16 @@ export function exportThreadAsMarkdown(thread: ConversationThread) {
           ? `Folio (${m.triModelLabel})`
           : 'Folio';
       const time = new Date(m.createdAt).toLocaleString();
-      const dur = typeof m.durationMs === 'number' ? ` · ${(m.durationMs / 1000).toFixed(2)}s` : '';
       const body = m.censored ? '[Censored]' : m.text || m.error || '';
-      return [`## ${speaker} (${time}${dur})`, '', body, ''];
+      const attNote =
+        m.attachments && m.attachments.length > 0
+          ? `\n\n_Files in Folio DB:_ ${m.attachments
+              .map((a) =>
+                a.dbFileId ? `\`${a.name}\` (\`dbFileId:${a.dbFileId}\`)` : `\`${a.name}\``
+              )
+              .join(', ')}`
+          : '';
+      return [`## ${speaker} (${time})`, '', `${body}${attNote}`, ''];
     }),
   ];
   triggerTextDownload(
@@ -130,31 +170,26 @@ export function exportThreadAsMarkdown(thread: ConversationThread) {
 export function exportThreadAsJson(thread: ConversationThread) {
   if (!thread || thread.messages.length === 0) return;
   const payload = {
-    schema: 'folio.thread/v1',
-    version: '4.1-zero',
+    schema: 'folio.thread/v2',
     exportedAt: new Date().toISOString(),
     thread: {
       id: thread.id,
       title: thread.title,
       modelId: thread.modelId,
-      groupName: thread.groupName,
-      incognito: Boolean(thread.incognito),
+      ...(thread.groupName ? { groupName: thread.groupName } : {}),
+      ...(thread.incognito ? { incognito: true } : {}),
       createdAt: new Date(thread.createdAt).toISOString(),
       updatedAt: new Date(thread.updatedAt).toISOString(),
       messages: thread.messages.map((m) => ({
         id: m.id,
         role: m.role,
-        modelId: m.modelId,
-        triModelLabel: m.triModelLabel,
+        ...(m.modelId ? { modelId: m.modelId } : {}),
+        ...(m.triModelLabel ? { triModelLabel: m.triModelLabel } : {}),
         createdAt: new Date(m.createdAt).toISOString(),
-        durationMs: m.durationMs,
         text: m.censored ? '[Censored]' : m.text || m.error || '',
-        thoughts: m.thoughts,
-        attachments: m.attachments?.map((a) => ({
-          name: a.name,
-          mimeType: a.mimeType,
-          size: a.size,
-        })),
+        ...(m.attachments && m.attachments.length > 0
+          ? { attachments: m.attachments.map(buildExportAttachmentRef) }
+          : {}),
       })),
     },
   };
@@ -169,7 +204,7 @@ export function exportThreadAsXml(thread: ConversationThread) {
   if (!thread || thread.messages.length === 0) return;
   const xml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
-    `<folioThread id="${escapeXml(thread.id)}" title="${escapeXml(thread.title)}" model="${escapeXml(thread.modelId)}" version="4.1-zero" exportedAt="${new Date().toISOString()}">`,
+    `<folioThread id="${escapeXml(thread.id)}" title="${escapeXml(thread.title)}" model="${escapeXml(thread.modelId)}" schema="folio.thread/v2" exportedAt="${new Date().toISOString()}">`,
     ...thread.messages.map(messageToXml),
     '</folioThread>',
   ].join('\n');

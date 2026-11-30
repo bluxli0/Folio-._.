@@ -134,6 +134,120 @@
         }
       },
       "required": ["id", "ownerId", "name", "description", "parametersJson", "handlerCode", "enabled", "createdAt", "updatedAt"]
+    },
+    "StoredFileRecord": {
+      "title": "StoredFileRecord",
+      "description": "Metadata and compact summary for a file persisted in Folio's database instead of inline chat exports (binary payloads stay in disk/SQLite storage, never in Firestore)",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "File byte size stored in Folio DB"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "isText": {
+          "type": "boolean"
+        },
+        "workspacePath": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "threadId", "name", "mimeType", "sizeBytes", "sha256", "isText", "createdAt", "updatedAt"]
+    },
+    "ArchivedMemoryChunk": {
+      "title": "ArchivedMemoryChunk",
+      "description": "Compacted overflow conversation memory chunk indexed for long-running threads exceeding the 1M token context budget",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "turnStart": {
+          "type": "integer"
+        },
+        "turnEnd": {
+          "type": "integer"
+        },
+        "digest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000
+        },
+        "keywords": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "tokenEstimate": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "threadId", "turnStart", "turnEnd", "digest", "keywords", "tokenEstimate", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -154,6 +268,18 @@
         "$ref": "#/entities/CustomFunctionTool"
       },
       "description": "User-owned custom function calling schemas and environment handlers."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": {
+        "$ref": "#/entities/StoredFileRecord"
+      },
+      "description": "User-owned stored file metadata & compact summaries referenced by chat turns and exports."
+    },
+    "/users/{userId}/memory/{memoryId}": {
+      "schema": {
+        "$ref": "#/entities/ArchivedMemoryChunk"
+      },
+      "description": "User-owned overflow conversation memory digests archived when threads exceed active context budget."
     }
   }
 }

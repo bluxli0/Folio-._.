@@ -26,10 +26,13 @@ import {
   getSafetySummaryLabel,
 } from './data/presets';
 import {
+  auth,
   deleteCustomInstruction,
   deleteCustomTool,
   ensureUserProfileDoc,
   fetchUserPreferences,
+  isAccountAccessAllowed,
+  saveArchivedMemoryToFirestore,
   saveCustomInstruction,
   saveCustomTool,
   subscribeAuthUser,
@@ -524,12 +527,21 @@ export default function App() {
           ...m,
           attachments: m.attachments?.map((a) => ({
             ...a,
-            textContent:
-              a.textContent && a.textContent.length > 64_000
-                ? a.textContent.slice(0, 64_000)
-                : a.textContent,
-            data: a.data && a.data.length > 256_000 ? undefined : a.data,
-            previewUrl: a.previewUrl && a.previewUrl.length > 256_000 ? undefined : a.previewUrl,
+            // Files stored in Folio DB don't need inline base64/large text blobs duplicated inside localStorage
+            textContent: a.dbFileId
+              ? a.textContent && a.textContent.length > 2000
+                ? `${a.textContent.slice(0, 2000)}\n... [full file stored in Folio DB: ${a.dbFileId}]`
+                : a.textContent
+              : a.textContent && a.textContent.length > 64_000
+              ? a.textContent.slice(0, 64_000)
+              : a.textContent,
+            data: a.dbFileId || (a.data && a.data.length > 256_000) ? undefined : a.data,
+            previewUrl:
+              a.dbFileId && !a.isText
+                ? `/api/db/files/${encodeURIComponent(a.dbFileId)}/content`
+                : a.previewUrl && a.previewUrl.length > 256_000
+                ? undefined
+                : a.previewUrl,
           })),
         })),
       }));
@@ -654,7 +666,7 @@ export default function App() {
         if (!rawJson) return;
 
         const event = JSON.parse(rawJson) as {
-          type: 'ping' | 'meta' | 'chunk' | 'thought' | 'tool_call' | 'tool_result' | 'done' | 'error';
+          type: 'ping' | 'meta' | 'chunk' | 'thought' | 'tool_call' | 'tool_result' | 'memory_archived' | 'done' | 'error';
           modelId?: ModelChoiceId;
           fallbackFrom?: ModelChoiceId;
           text?: string;
@@ -665,9 +677,36 @@ export default function App() {
           args?: Record<string, unknown>;
           result?: unknown;
           ok?: boolean;
+          threadId?: string;
+          turnStart?: number;
+          turnEnd?: number;
+          digest?: string;
+          keywords?: string;
+          tokenEstimate?: number;
         };
 
         if (event.type === 'ping') {
+          return;
+        } else if (event.type === 'memory_archived') {
+          const user = auth.currentUser;
+          if (
+            user &&
+            isAccountAccessAllowed(user) &&
+            event.threadId &&
+            event.digest &&
+            typeof event.turnStart === 'number' &&
+            typeof event.turnEnd === 'number'
+          ) {
+            void saveArchivedMemoryToFirestore(user.uid, {
+              id: `${event.threadId}_${event.turnStart}_${event.turnEnd}`.replace(/[^a-zA-Z0-9_-]/g, '_'),
+              threadId: event.threadId,
+              turnStart: event.turnStart,
+              turnEnd: event.turnEnd,
+              digest: event.digest,
+              keywords: event.keywords || '',
+              tokenEstimate: event.tokenEstimate || 0,
+            }).catch(() => {});
+          }
           return;
         } else if (event.type === 'meta' && event.modelId) {
           updateThread(threadId, (t) => ({
@@ -763,72 +802,65 @@ export default function App() {
       try {
         const payloadMessages = historyMessages.map((m, idx) => {
           const isRecentTurn = idx >= historyMessages.length - 2;
+          const cleanAttachments = m.attachments?.map((a) => {
+            // Strip raw file bloat on older turns when already stored in Folio DB or workspace
+            const omitOldText = !isRecentTurn && Boolean(a.dbFileId || a.workspacePath);
+            const trimmedTextContent = omitOldText
+              ? undefined
+              : !isRecentTurn && a.textContent && a.textContent.length > 8_000
+              ? a.textContent.slice(0, 8_000)
+              : a.textContent;
+            return {
+              ...(a.dbFileId ? { dbFileId: a.dbFileId } : {}),
+              name: a.name,
+              mimeType: a.mimeType,
+              ...(isRecentTurn && a.data ? { data: a.data } : {}),
+              isText: a.isText,
+              ...(trimmedTextContent !== undefined ? { textContent: trimmedTextContent } : {}),
+              ...(a.workspacePath ? { workspacePath: a.workspacePath } : {}),
+            };
+          });
+          // Preserve model text (including model-generated JSON specs) intact, while omitting Folio-only metadata
           return {
             role: m.role,
             text: m.text,
-            attachments: m.attachments?.map((a) => {
-              const trimmedTextContent =
-                !isRecentTurn && a.textContent && a.textContent.length > 16_000
-                  ? a.textContent.slice(0, 16_000)
-                  : a.textContent;
-              return {
-                name: a.name,
-                mimeType: a.mimeType,
-                data: isRecentTurn ? a.data : undefined,
-                isText: a.isText,
-                textContent: trimmedTextContent,
-                workspacePath: a.workspacePath,
-                tokenEstimate: a.tokenEstimate,
-                truncatedForContext:
-                  Boolean(a.truncatedForContext) ||
-                  (!isRecentTurn && Boolean(a.textContent && a.textContent.length > 16_000)),
-              };
-            }),
+            ...(cleanAttachments && cleanAttachments.length > 0
+              ? { attachments: cleanAttachments }
+              : {}),
           };
         });
 
-        // Build strictly isolated sharedSessionsContext only from explicitly allowed sessions
+        // Build lean plain-text sharedSessionsContext instead of bloated JSON wrappers
         const currentThread = threads.find((t) => t.id === threadId);
         const linkTemp = Boolean(currentThread?.triModelConfig?.linkTempSessions);
-        const sharedSessionsContext = currentThread
+        const matchingSharedThreads = currentThread
           ? currentThread.incognito
-            ? threads
-                .filter((t) => {
-                  if (t.id === threadId || t.messages.length === 0) return false;
-                  const isTemp = Boolean(t.incognito || (t.retention && t.retention !== 'permanent'));
-                  if (!isTemp) return false;
-                  if (linkTemp) return true;
-                  return Boolean(currentThread.sharedThreadIds?.includes(t.id));
-                })
-                .slice(0, 5)
-                .map((t) => ({
-                  id: t.id,
-                  title: t.title,
-                  groupName: t.groupName,
-                  recentMessages: t.messages.slice(-4).map((m) => ({
-                    role: m.role,
-                    snippet: (m.text || '').slice(0, 500),
-                  })),
-                }))
-            : threads
-                .filter((t) => {
-                  if (t.id === threadId || t.incognito || t.messages.length === 0) return false;
-                  if (allowAllSessionsView) return true;
-                  if (currentThread.groupName && t.groupName === currentThread.groupName) return true;
-                  if (currentThread.sharedThreadIds?.includes(t.id)) return true;
-                  return false;
-                })
-                .slice(0, 5)
-                .map((t) => ({
-                  id: t.id,
-                  title: t.title,
-                  groupName: t.groupName,
-                  recentMessages: t.messages.slice(-4).map((m) => ({
-                    role: m.role,
-                    snippet: (m.text || '').slice(0, 500),
-                  })),
-                }))
+            ? threads.filter((t) => {
+                if (t.id === threadId || t.messages.length === 0) return false;
+                const isTemp = Boolean(t.incognito || (t.retention && t.retention !== 'permanent'));
+                if (!isTemp) return false;
+                if (linkTemp) return true;
+                return Boolean(currentThread.sharedThreadIds?.includes(t.id));
+              })
+            : threads.filter((t) => {
+                if (t.id === threadId || t.incognito || t.messages.length === 0) return false;
+                if (allowAllSessionsView) return true;
+                if (currentThread.groupName && t.groupName === currentThread.groupName) return true;
+                if (currentThread.sharedThreadIds?.includes(t.id)) return true;
+                return false;
+              })
           : [];
+
+        const sharedSessionsContext = matchingSharedThreads
+          .slice(0, 4)
+          .map((t) => {
+            const msgs = t.messages
+              .slice(-3)
+              .map((m) => `${m.role === 'model' ? 'Model' : 'User'}: ${(m.text || '').replace(/\s+/g, ' ').slice(0, 320)}`)
+              .join(' | ');
+            return `- ${t.title}: ${msgs}`;
+          })
+          .join('\n');
 
         let activeWorkspaceId = 'folio-sandbox-1';
         try {
@@ -840,7 +872,9 @@ export default function App() {
           // Ignore storage error
         }
 
+        const enabledCustomTools = customTools.filter((t) => t.enabled);
         const requestPayload = {
+          threadId,
           messages: payloadMessages,
           modelId,
           autoFallback,
@@ -848,15 +882,16 @@ export default function App() {
           systemInstruction,
           safetyFilters,
           activeWorkspaceId,
-          sharedSessionsContext,
-          isIncognito: Boolean(currentThread?.incognito),
-          immersivePureCode:
-            immersivePureCodeOverride ?? Boolean(currentThread?.immersivePureCode),
+          ...(sharedSessionsContext ? { sharedSessionsContext } : {}),
+          ...(currentThread?.incognito ? { isIncognito: true } : {}),
+          ...(immersivePureCodeOverride ?? currentThread?.immersivePureCode
+            ? { immersivePureCode: true }
+            : {}),
           thinkingMode: currentThread?.thinkingMode || 'medium',
           entropicAuditorEnabled: Boolean(currentThread?.entropicAuditorEnabled),
           semanticEngineEnabled: currentThread?.semanticEngineEnabled !== false,
           metaScriptingEnabled: Boolean(currentThread?.metaScriptingEnabled),
-          customTools: customTools.filter((t) => t.enabled),
+          ...(enabledCustomTools.length > 0 ? { customTools: enabledCustomTools } : {}),
         };
         const requestBody = JSON.stringify(requestPayload);
 
@@ -2287,6 +2322,7 @@ export default function App() {
                 <Composer
                   isStreaming={isStreamingActiveThread}
                   centered={true}
+                  activeThreadId={activeThread.id}
                   activeModelId={activeThread.modelId}
                   externalAttachments={pendingAttachments}
                   onConsumeExternalAttachments={handleConsumePendingAttachments}
@@ -2371,6 +2407,7 @@ export default function App() {
 
               <Composer
                 isStreaming={isStreamingActiveThread}
+                activeThreadId={activeThread.id}
                 activeModelId={activeThread.modelId}
                 externalAttachments={pendingAttachments}
                 onConsumeExternalAttachments={handleConsumePendingAttachments}

@@ -1,5 +1,5 @@
 # Folio v4.2 Production Container (Cloud Run 8-32 GiB / Linux VPS + Swap / Railway / Fly.io)
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
     PORT=3000 \

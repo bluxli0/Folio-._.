@@ -25,10 +25,12 @@ import {
   UnicodeStyleKind,
   transformUnicodeText,
 } from '../utils/textFormatting';
+import { auth, isAccountAccessAllowed, saveStoredFileToFirestore } from '../firebase';
 
 interface ComposerProps {
   isStreaming: boolean;
   centered?: boolean;
+  activeThreadId?: string;
   activeModelId?: ModelChoiceId;
   externalAttachments?: ChatAttachment[];
   onConsumeExternalAttachments?: () => void;
@@ -108,13 +110,43 @@ function buildTokenBudgetedExcerpt(text: string, filename: string, totalBytes: n
   ].join('\n');
 }
 
-async function uploadFileToWorkspace(file: File): Promise<string | null> {
+interface DbStoredFileMeta {
+  id: string;
+  threadId: string;
+  workspacePath?: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  isText: boolean;
+  sha256: string;
+  summary: string;
+}
+
+function syncFileMetadataToFirestore(file: DbStoredFileMeta) {
+  const user = auth.currentUser;
+  if (!user || !isAccountAccessAllowed(user)) return;
+  void saveStoredFileToFirestore(user.uid, {
+    id: file.id,
+    threadId: file.threadId,
+    name: file.name,
+    mimeType: file.mimeType,
+    sizeBytes: file.sizeBytes,
+    sha256: file.sha256,
+    isText: file.isText,
+    workspacePath: file.workspacePath,
+    summary: file.summary,
+  }).catch(() => {});
+}
+
+async function uploadFileToFolioDb(
+  file: File,
+  threadId: string,
+  isText: boolean
+): Promise<DbStoredFileMeta | null> {
   const wsId = getActiveWorkspaceId();
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const relPath = `uploads/${Date.now()}-${safeName}`;
   try {
     const res = await fetch(
-      `/api/workspace/${encodeURIComponent(wsId)}/upload-large?path=${encodeURIComponent(relPath)}`,
+      `/api/db/files/upload?workspaceId=${encodeURIComponent(wsId)}&threadId=${encodeURIComponent(threadId)}&name=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(file.type || 'application/octet-stream')}&isText=${isText ? '1' : '0'}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/octet-stream' },
@@ -122,8 +154,43 @@ async function uploadFileToWorkspace(file: File): Promise<string | null> {
       }
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as { path?: string };
-    return data.path || relPath;
+    const data = (await res.json()) as { file?: DbStoredFileMeta };
+    if (data.file) {
+      syncFileMetadataToFirestore(data.file);
+      return data.file;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function registerInlinePayloadInFolioDb(payload: {
+  threadId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  isText: boolean;
+  textContent?: string;
+  base64Data?: string;
+}): Promise<DbStoredFileMeta | null> {
+  const wsId = getActiveWorkspaceId();
+  try {
+    const res = await fetch('/api/db/files', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceId: wsId,
+        ...payload,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { file?: DbStoredFileMeta };
+    if (data.file) {
+      syncFileMetadataToFirestore(data.file);
+      return data.file;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -149,6 +216,7 @@ interface StockSearchResponse {
 export const Composer: React.FC<ComposerProps> = ({
   isStreaming,
   centered = false,
+  activeThreadId = 'global',
   activeModelId,
   externalAttachments,
   onConsumeExternalAttachments,
@@ -186,10 +254,35 @@ export const Composer: React.FC<ComposerProps> = ({
 
   useEffect(() => {
     if (externalAttachments && externalAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...externalAttachments].slice(0, 6));
+      const incoming = externalAttachments;
       onConsumeExternalAttachments?.();
+      void Promise.all(
+        incoming.map(async (att) => {
+          if (att.dbFileId || (!att.data && !att.textContent)) return att;
+          const dbMeta = await registerInlinePayloadInFolioDb({
+            threadId: activeThreadId,
+            name: att.name,
+            mimeType: att.mimeType,
+            sizeBytes: att.size,
+            isText: att.isText,
+            textContent: att.textContent,
+            base64Data: att.data,
+          });
+          return dbMeta
+            ? {
+                ...att,
+                dbFileId: dbMeta.id,
+                sha256: dbMeta.sha256,
+                workspacePath: dbMeta.workspacePath || att.workspacePath,
+                storage: 'folio-db' as const,
+              }
+            : att;
+        })
+      ).then((hydrated) => {
+        setAttachments((prev) => [...prev, ...hydrated].slice(0, 6));
+      });
     }
-  }, [externalAttachments, onConsumeExternalAttachments]);
+  }, [externalAttachments, onConsumeExternalAttachments, activeThreadId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -247,22 +340,25 @@ export const Composer: React.FC<ComposerProps> = ({
       }
 
       if (!isImage && !isText) {
-        const savedPath = await uploadFileToWorkspace(file);
-        if (!savedPath) {
-          setAttachmentError(`Could not upload binary file ${file.name} to workspace.`);
+        const dbMeta = await uploadFileToFolioDb(file, activeThreadId, false);
+        if (!dbMeta) {
+          setAttachmentError(`Could not store binary file ${file.name} in Folio database.`);
           continue;
         }
         added.push({
           id: crypto.randomUUID(),
+          dbFileId: dbMeta.id,
+          sha256: dbMeta.sha256,
+          storage: 'folio-db',
           name: file.name,
           mimeType: file.type || 'application/octet-stream',
           size: file.size,
           isText: true,
-          workspacePath: savedPath,
+          workspacePath: dbMeta.workspacePath,
           tokenEstimate: Math.ceil(file.size / 4),
           truncatedForContext: true,
           source: 'upload',
-          textContent: `[Asset file "${file.name}" (${formatBytes(file.size)}) uploaded to workspace at "${savedPath}".]`,
+          textContent: `[File "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta.id}); use folio_db_read_file or workspace_read_file to inspect.]`,
         });
         continue;
       }
@@ -270,36 +366,50 @@ export const Composer: React.FC<ComposerProps> = ({
       try {
         if (isImage) {
           if (file.size > INLINE_IMAGE_MAX_BYTES) {
-            const savedPath = await uploadFileToWorkspace(file);
+            const dbMeta = await uploadFileToFolioDb(file, activeThreadId, false);
             added.push({
               id: crypto.randomUUID(),
+              dbFileId: dbMeta?.id,
+              sha256: dbMeta?.sha256,
+              storage: dbMeta ? 'folio-db' : 'workspace',
               name: file.name,
               mimeType: file.type,
               size: file.size,
               isText: true,
-              workspacePath: savedPath || undefined,
+              workspacePath: dbMeta?.workspacePath,
               tokenEstimate: 1024,
               truncatedForContext: true,
               source: 'upload',
-              textContent: `[Large image "${file.name}" (${formatBytes(file.size)}) saved in workspace at "${savedPath || file.name}".]`,
+              textContent: `[Large image "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta?.id || file.name}).]`,
             });
           } else {
             const base64 = await readFileAsBase64(file);
             const previewUrl = `data:${file.type};base64,${base64}`;
+            const dbMeta = await registerInlinePayloadInFolioDb({
+              threadId: activeThreadId,
+              name: file.name,
+              mimeType: file.type,
+              sizeBytes: file.size,
+              isText: false,
+              base64Data: base64,
+            });
             added.push({
               id: crypto.randomUUID(),
+              dbFileId: dbMeta?.id,
+              sha256: dbMeta?.sha256,
+              storage: dbMeta ? 'folio-db' : undefined,
               name: file.name,
               mimeType: file.type,
               size: file.size,
               isText: false,
               data: base64,
-              previewUrl,
+              previewUrl: dbMeta ? `/api/db/files/${encodeURIComponent(dbMeta.id)}/content` : previewUrl,
               tokenEstimate: 258,
               source: 'upload',
             });
           }
         } else if (file.size > 180 * 1024) {
-          const savedPath = await uploadFileToWorkspace(file);
+          const dbMeta = await uploadFileToFolioDb(file, activeThreadId, true);
           let excerptText = '';
           let fullTokens = Math.ceil(file.size / 4);
           if (file.size <= 16 * 1024 * 1024) {
@@ -317,26 +427,41 @@ export const Composer: React.FC<ComposerProps> = ({
 
           added.push({
             id: crypto.randomUUID(),
+            dbFileId: dbMeta?.id,
+            sha256: dbMeta?.sha256,
+            storage: dbMeta ? 'folio-db' : 'workspace',
             name: file.name,
             mimeType: file.type || 'text/plain',
             size: file.size,
             isText: true,
             textContent: excerptText,
             tokenEstimate: fullTokens,
-            workspacePath: savedPath || undefined,
+            workspacePath: dbMeta?.workspacePath,
             truncatedForContext: true,
             source: 'upload',
           });
         } else {
           const textContent = await file.text();
+          const dbMeta = await registerInlinePayloadInFolioDb({
+            threadId: activeThreadId,
+            name: file.name,
+            mimeType: file.type || 'text/plain',
+            sizeBytes: file.size,
+            isText: true,
+            textContent,
+          });
           added.push({
             id: crypto.randomUUID(),
+            dbFileId: dbMeta?.id,
+            sha256: dbMeta?.sha256,
+            storage: dbMeta ? 'folio-db' : undefined,
             name: file.name,
             mimeType: file.type || 'text/plain',
             size: file.size,
             isText: true,
             textContent,
             tokenEstimate: estimateTokens(textContent),
+            workspacePath: dbMeta?.workspacePath,
             source: 'upload',
           });
         }

@@ -443,3 +443,114 @@ export async function deleteCustomTool(uid: string, id: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+export interface FirestoreStoredFileRecord {
+  id: string;
+  threadId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  isText: boolean;
+  workspacePath?: string;
+  summary?: string;
+}
+
+export async function saveStoredFileToFirestore(
+  uid: string,
+  record: FirestoreStoredFileRecord
+): Promise<void> {
+  const safeId = record.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const safeThreadId = record.threadId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'global';
+  const path = `users/${uid}/files/${safeId}`;
+  const ref = doc(db, 'users', uid, 'files', safeId);
+  try {
+    const snap = await getDoc(ref);
+    const payload = {
+      id: safeId,
+      ownerId: uid,
+      threadId: safeThreadId,
+      name: (record.name || 'file').slice(0, 256),
+      mimeType: (record.mimeType || 'application/octet-stream').slice(0, 128),
+      sizeBytes: Math.max(0, Math.min(209_715_200, Math.floor(record.sizeBytes || 0))),
+      sha256: (record.sha256 || '0000000000000000').slice(0, 128),
+      isText: Boolean(record.isText),
+      ...(record.workspacePath ? { workspacePath: record.workspacePath.slice(0, 512) } : {}),
+      ...(record.summary ? { summary: record.summary.slice(0, 4000) } : {}),
+    };
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        threadId: payload.threadId,
+        name: payload.name,
+        mimeType: payload.mimeType,
+        sizeBytes: payload.sizeBytes,
+        isText: payload.isText,
+        ...(payload.workspacePath ? { workspacePath: payload.workspacePath } : {}),
+        ...(payload.summary ? { summary: payload.summary } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export interface FirestoreArchivedMemoryChunk {
+  id: string;
+  threadId: string;
+  turnStart: number;
+  turnEnd: number;
+  digest: string;
+  keywords: string;
+  tokenEstimate: number;
+}
+
+export async function saveArchivedMemoryToFirestore(
+  uid: string,
+  chunk: FirestoreArchivedMemoryChunk
+): Promise<void> {
+  const safeId = chunk.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const safeThreadId = chunk.threadId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'thread';
+  const path = `users/${uid}/memory/${safeId}`;
+  const ref = doc(db, 'users', uid, 'memory', safeId);
+  try {
+    const snap = await getDoc(ref);
+    const turnStart = Math.max(0, Math.floor(chunk.turnStart));
+    const turnEnd = Math.max(turnStart, Math.floor(chunk.turnEnd));
+    const digest = (chunk.digest || 'Archived turn').slice(0, 32000);
+    const keywords = (chunk.keywords || '').slice(0, 1000);
+    const tokenEstimate = Math.max(0, Math.floor(chunk.tokenEstimate || 0));
+
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: safeId,
+        ownerId: uid,
+        threadId: safeThreadId,
+        turnStart,
+        turnEnd,
+        digest,
+        keywords,
+        tokenEstimate,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        turnEnd,
+        digest,
+        keywords,
+        tokenEstimate,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+

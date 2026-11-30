@@ -1,0 +1,36 @@
+{
+  "name": "Folio Studio (Node 22 + Python 3 + SQLite)",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "Folio AI Studio",
+      "onAutoForward": "openBrowserOnce"
+    }
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
+  "postStartCommand": "nohup npm run dev > /tmp/folio-dev.log 2>&1 &",
+  "secrets": {
+    "GEMINI_API_KEY": {
+      "description": "Google Gemini API key for cloud model calls inside the Codespace"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}

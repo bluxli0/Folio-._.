@@ -31,6 +31,17 @@ import {
 import { FOLIO_CHANGELOGS, FOLIO_CURRENT_VERSION } from './src/data/changelogs';
 import { ENGINE_DATASETS, type EngineDatasetId, searchEngineDatasets } from './src/data/engineDatasets';
 import { FOLIO_DOCS_SECTIONS, searchFolioDocs } from './src/data/folioDocs';
+import {
+  archiveThreadTurns,
+  getStoredFileBinary,
+  getStoredFileMeta,
+  getThreadArchiveStats,
+  listStoredFiles,
+  readArchivedTurnRange,
+  readStoredFileSlice,
+  searchArchivedMemory,
+  storeFileInDb,
+} from './server/folioDb';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,8 +71,10 @@ function createGeminiClient(apiVersion?: string) {
 }
 
 interface IncomingAttachment {
+  dbFileId?: string;
   name: string;
   mimeType: string;
+  size?: number;
   data?: string;
   isText?: boolean;
   textContent?: string;
@@ -765,6 +778,7 @@ function detectCreativeIntents(msgs: IncomingMessage[]): CreativeIntentProfile {
 }
 
 interface ChatPipelineParams {
+  threadId?: string;
   messages: IncomingMessage[];
   modelId?: ModelChoiceId;
   neoMode?: 'llm' | 'rule';
@@ -1210,6 +1224,7 @@ async function runNeo4Pipeline(params: ChatPipelineParams, fallbackFrom?: ModelC
 
 async function runFolioChatPipeline(params: ChatPipelineParams): Promise<void> {
   const {
+    threadId,
     messages,
     modelId,
     autoFallback,
@@ -1233,9 +1248,190 @@ async function runFolioChatPipeline(params: ChatPipelineParams): Promise<void> {
     return runNeo4Pipeline(params);
   }
 
+  const estimateMsgTokens = (msg: IncomingMessage): number => {
+    let chars = msg.text ? msg.text.length : 0;
+    let mediaOverhead = 0;
+    for (const att of msg.attachments || []) {
+      if (att.textContent) chars += att.textContent.length;
+      if (att.data) mediaOverhead += 1500;
+    }
+    return Math.ceil(chars / 3.6) + mediaOverhead + 16;
+  };
+
+  const latestUserQueryText =
+    [...messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
+
+  const applySlidingTokenBudget = (
+    rawMessages: IncomingMessage[],
+    maxInputTokens = 720_000
+  ): {
+    budgeted: IncomingMessage[];
+    compactedTurns: number;
+    estimatedTokens: number;
+    archivedDigest?: string;
+    archivedKeywords?: string;
+    archivedTokens?: number;
+  } => {
+    const counts = rawMessages.map(estimateMsgTokens);
+    const totalTokens = counts.reduce((acc, n) => acc + n, 0);
+    if (totalTokens <= maxInputTokens || rawMessages.length <= 1) {
+      if (rawMessages.length === 1 && totalTokens > maxInputTokens) {
+        const only = rawMessages[0];
+        const maxChars = Math.floor((maxInputTokens - 4000) * 3.5);
+        if (threadId && !isIncognito && only.text.length > maxChars) {
+          archiveThreadTurns(threadId, [
+            { turnIndex: 0, role: only.role, content: only.text, tokenEstimate: totalTokens },
+          ]);
+        }
+        return {
+          budgeted: [
+            {
+              ...only,
+              text:
+                only.text.length > maxChars
+                  ? `${only.text.slice(0, maxChars)}\n\n[Truncated trailing chars for 1M token window — full text archived in Folio DB${threadId ? ` for thread "${threadId}"` : ''}; call memory_archive_search to inspect.]`
+                  : only.text,
+            },
+          ],
+          compactedTurns: 1,
+          estimatedTokens: totalTokens,
+        };
+      }
+      return { budgeted: rawMessages, compactedTurns: 0, estimatedTokens: totalTokens };
+    }
+
+    const recentBudget = Math.floor(maxInputTokens * 0.78);
+    const recentSlice: IncomingMessage[] = [];
+    let usedTokens = 0;
+    for (let i = rawMessages.length - 1; i >= 0; i -= 1) {
+      let candidate = rawMessages[i];
+      let msgTokens = counts[i];
+      if (recentSlice.length === 0 && msgTokens > recentBudget) {
+        const maxChars = Math.floor((recentBudget - 4000) * 3.5);
+        candidate = {
+          ...candidate,
+          text:
+            candidate.text.length > maxChars
+              ? `${candidate.text.slice(0, maxChars)}\n\n[Truncated trailing chars for 1M headroom — full message archived in Folio DB]`
+              : candidate.text,
+        };
+        msgTokens = estimateMsgTokens(candidate);
+      }
+      if (recentSlice.length === 0 || usedTokens + msgTokens <= recentBudget) {
+        recentSlice.unshift(candidate);
+        usedTokens += msgTokens;
+      } else {
+        break;
+      }
+    }
+
+    const droppedCount = rawMessages.length - recentSlice.length;
+    if (droppedCount <= 0) {
+      return { budgeted: recentSlice, compactedTurns: 0, estimatedTokens: totalTokens };
+    }
+
+    const dropped = rawMessages.slice(0, droppedCount);
+    let archivedTokens = 0;
+    if (threadId && !isIncognito) {
+      archiveThreadTurns(
+        threadId,
+        dropped.map((m, i) => {
+          const tok = counts[i] || Math.ceil((m.text || '').length / 3.6);
+          archivedTokens += tok;
+          return {
+            turnIndex: i,
+            role: m.role,
+            content: m.text || '',
+            tokenEstimate: tok,
+          };
+        })
+      );
+    } else {
+      archivedTokens = dropped.reduce((s, _, i) => s + (counts[i] || 0), 0);
+    }
+
+    const maxDigestChars = 36_000;
+    const digestLines: string[] = [];
+    let digestChars = 0;
+    for (let i = 0; i < dropped.length; i += 1) {
+      const m = dropped[i];
+      const snippet = (m.text || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+      if (!snippet) continue;
+      const line = `${m.role === 'user' ? 'User' : 'Model'} #${i}: ${snippet}`;
+      if (digestChars + line.length + 1 > maxDigestChars) break;
+      digestLines.push(line);
+      digestChars += line.length + 1;
+    }
+
+    const retrievedHits =
+      threadId && !isIncognito && latestUserQueryText
+        ? searchArchivedMemory(threadId, latestUserQueryText, 4)
+        : [];
+    const retrievedSection =
+      retrievedHits.length > 0
+        ? `\n\n[Relevant DB Memory Retrieved for Current Query]\n${retrievedHits
+            .map((h) => `Turn #${h.turnIndex} (${h.role}): ${h.content.slice(0, 1400)}`)
+            .join('\n---\n')}`
+        : '';
+
+    const digestText = `[Archived DB Memory — ${droppedCount} earlier turns stored in Folio DB${threadId ? ` (threadId="${threadId}")` : ''}; call memory_archive_search to query any earlier detail]\n${digestLines.join('\n')}${retrievedSection}`;
+    const keywords = Array.from(
+      new Set(
+        (digestLines.join(' ').toLowerCase().match(/[a-z0-9_]{4,}/g) || []).slice(0, 40)
+      )
+    )
+      .join(' ')
+      .slice(0, 1000);
+
+    const digestMessage: IncomingMessage = {
+      role: 'user',
+      text: digestText,
+    };
+    const digestAck: IncomingMessage = {
+      role: 'model',
+      text: 'Understood — earlier thread history is indexed in the Folio database and referenced above.',
+    };
+
+    return {
+      budgeted: [digestMessage, digestAck, ...recentSlice],
+      compactedTurns: droppedCount,
+      estimatedTokens: totalTokens,
+      archivedDigest: digestLines.join('\n').slice(0, 31_000),
+      archivedKeywords: keywords,
+      archivedTokens,
+    };
+  };
+
+  const {
+    budgeted: budgetedMessages,
+    compactedTurns,
+    estimatedTokens: rawPromptTokens,
+    archivedDigest,
+    archivedKeywords,
+    archivedTokens,
+  } = applySlidingTokenBudget(messages);
+
+  if (compactedTurns > 0) {
+    onEvent({
+      type: 'thought',
+      text: `• DB Overflow Memory: archived ${compactedTurns} earlier turn(s) (~${rawPromptTokens.toLocaleString()} raw tokens) into Folio DB and retrieved matching history for this turn.\n`,
+    });
+    if (threadId && !isIncognito && archivedDigest) {
+      onEvent({
+        type: 'memory_archived',
+        threadId,
+        turnStart: 0,
+        turnEnd: compactedTurns - 1,
+        digest: archivedDigest,
+        keywords: archivedKeywords || '',
+        tokenEstimate: archivedTokens || rawPromptTokens,
+      });
+    }
+  }
+
   const streamStartTime = Date.now();
   const ai = createGeminiClient();
-  const contents = messages.map((msg) => {
+  const contents = budgetedMessages.map((msg) => {
     const parts: Array<
       | { text: string }
       | { inlineData: { mimeType: string; data: string } }
@@ -1243,22 +1439,22 @@ async function runFolioChatPipeline(params: ChatPipelineParams): Promise<void> {
 
     if (msg.attachments && msg.attachments.length > 0) {
       for (const att of msg.attachments) {
-        const metaParts = [
-          `Attached file: ${att.name}`,
-          att.workspacePath ? `workspacePath: "${att.workspacePath}"` : '',
-          att.tokenEstimate ? `~${att.tokenEstimate} tokens` : '',
-          att.truncatedForContext
-            ? `TOKEN-BUDGETED EXCERPT (call workspace_read_file with path="${att.workspacePath}" and startOffset/maxChars to read any section)`
-            : '',
-        ].filter(Boolean);
+        const dbTag = att.dbFileId ? `dbFileId=${att.dbFileId}` : '';
+        const wsTag = att.workspacePath ? `path=${att.workspacePath}` : '';
+        const refTags = [att.name, att.mimeType, dbTag, wsTag].filter(Boolean).join(' | ');
 
         if (att.isText && att.textContent !== undefined) {
+          const alreadyTagged =
+            att.textContent.startsWith('[Large file ') ||
+            att.textContent.startsWith('[Asset file ') ||
+            att.textContent.startsWith('[Stock reference ') ||
+            att.textContent.startsWith('[Reference link ');
           parts.push({
-            text: `[${metaParts.join(' | ')}]\n\`\`\`\n${att.textContent}\n\`\`\``,
+            text: alreadyTagged ? att.textContent : `[${refTags}]\n\`\`\`\n${att.textContent}\n\`\`\``,
           });
         } else if (att.data && att.mimeType) {
-          if (att.workspacePath) {
-            parts.push({ text: `[${metaParts.join(' | ')}]` });
+          if (att.dbFileId || att.workspacePath) {
+            parts.push({ text: `[${refTags}]` });
           }
           parts.push({
             inlineData: {
@@ -1266,9 +1462,13 @@ async function runFolioChatPipeline(params: ChatPipelineParams): Promise<void> {
               data: att.data,
             },
           });
+        } else if (att.dbFileId) {
+          parts.push({
+            text: `[File in Folio DB: ${refTags} — call folio_db_read_file(fileId="${att.dbFileId}") to inspect]`,
+          });
         } else if (att.workspacePath) {
           parts.push({
-            text: `[${metaParts.join(' | ')} | mimeType: ${att.mimeType}. Stored in active workspace; use workspace_read_file or workspace_run_script to inspect or process it.]`,
+            text: `[File in workspace: ${refTags} — call workspace_read_file(path="${att.workspacePath}") to inspect]`,
           });
         }
       }
@@ -1340,10 +1540,7 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
 1. Match **Engine Studio Demo quality** every single time — NEVER output minimal 1-primitive placeholders! Always compose multi-layered atmospheric backdrops, multi-stop gradients (\`gradient\`, \`bayer4/bayer8\`, \`wetGlaze*\`), dynamic contact shadows & Marker Trick specular highlights, smooth easing or physics/IK kinematics, particle depth, storyboard camera framing, and matching math audio.
 2. Always call \`validate_creative_code\` before emitting your final JSON block.`;
 
-  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `
-FOLIO ${FOLIO_CURRENT_VERSION} RUNTIME OVERVIEW:
-- Visual & Audio Code Blocks supported inline: \`\`\`evo (33 3D geometries + FABRIK IK chains + modifiers/morphTargets/constraints/pathFollow/softBody/forceFields/triggers + 14 PBR presets + physics/hitboxes), \`\`\`stopmotion (v3 + 16 vector brushes + 21 curves + 22 studio defs + 130+ math/IK funcs + 36 easings + 20 audio presets), \`\`\`pixelart (up to 512px + 30 procedural draw ops + 18 post shaders + named palettes + 5x7 bitmap font), \`\`\`liquidmotion / \`\`\`liquiddrop / \`\`\`pixelmotion / \`\`\`motiondrop (hybrids), \`\`\`threejs (27 shapes + 20 PBR materials + 12 lighting rigs + 17 animations + FABRIK IK + trackTo + 11 IK math helpers), \`\`\`bbmodel, \`\`\`chart, \`\`\`quiz, \`\`\`html / \`\`\`tsx.
-- Tools: \`folio_docs_lookup\` (authoritative Folio Docs/SDK/CLI/Changelog search), GitHub & \`gh\` CLI, \`antigravity_cli\`, workspace files/scripts, \`blender_cli\` (with RAM watchdog & pure-Python OBJ fallback), \`stock_media_search\`, \`namecom_domain_sim\`, \`validate_creative_code\`.`;
+  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `FOLIO ${FOLIO_CURRENT_VERSION}: Supports \`evo\`, \`stopmotion\`, \`pixelart\`, \`threejs\`, \`liquidmotion\`, \`bbmodel\`, \`chart\`, \`quiz\`, \`html\`/\`tsx\`, plus DB memory/file tools (\`memory_archive_search\`, \`folio_db_read_file\`, \`workspace_*\`, \`folio_docs_lookup\`).`;
 
   const ghCliPath = getGitHubCliBinary();
   const blenderBin = getBlenderBinary();
@@ -1356,37 +1553,33 @@ FOLIO ${FOLIO_CURRENT_VERSION} RUNTIME OVERVIEW:
     // Keep default workspace
   }
 
+  const latestUserText =
+    [...messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
+  const needsEnvDetails =
+    /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|godot|cmake|kotlin|ffmpeg|github|repo|workspace|toolchain|environment|database|memory|token)\b/i.test(
+      latestUserText
+    );
+
   const [ghUserSummary, activeWsScan] = await Promise.all([
-    resolveChatGitHubUser(ghToken),
-    scanWorkspaceFiles(getWorkspaceDir(activeWsId)).catch(() => ({
-      files: [],
-      entryFolders: [],
-    })),
+    needsEnvDetails ? resolveChatGitHubUser(ghToken) : Promise.resolve(null),
+    needsEnvDetails || (messages.some((m) => Boolean(m.attachments?.length)))
+      ? scanWorkspaceFiles(getWorkspaceDir(activeWsId)).catch(() => ({
+          files: [],
+          entryFolders: [],
+        }))
+      : Promise.resolve({ files: [], entryFolders: [] }),
   ]);
 
-  const hasFfmpeg = fs.existsSync('/usr/bin/ffmpeg') || fs.existsSync('/usr/local/bin/ffmpeg');
-  const godotBin = getGodotBinary();
-  const cmakeBin = getCmakeBinary();
-  const kotlincBin = getKotlinBinary();
-  const LIVE_ENV_CONTEXT = `
-LIVE ENVIRONMENT STATE:
-- Engine: ${FOLIO_CURRENT_VERSION} (Codename: Folio Core)
-- CURRENT ACTIVE VERSION (AUTHORITATIVE): ${FOLIO_CURRENT_VERSION}. You are running ${FOLIO_CURRENT_VERSION} (upgraded from v4.1 Folio Zero and v4.0 OXYGEN). Always confirm **${FOLIO_CURRENT_VERSION}** with Official TypeScript & Python SDKs, \`folio\` CLI, Disk-Sharded SQLite FTS5/BM25 Knowledge Base (\`folio_docs_lookup\`), 4 GB RAM Watchdog & Snapshot Backups, Flash 4 / Omni Flash 1.2 / Neo 4 Python rule AI, EVO 3D Engine, Stop Motion v3, and Pixel Engine v3.
-- Memory Watchdog: ${getAvailableRamMb()} MB free RAM (${getMemInfoStats().totalRamMb} MB total, swap ${getMemInfoStats().swapTotalMb} MB — unprivileged container overlay caps RAM at 4,096 MB / 0 swap; move Folio via included Dockerfile to Cloud Run 8–32 GB, a Linux VPS with NVMe swapfile, or set FOLIO_REMOTE_LLM_URL).
-- GitHub: ${
-    ghUserSummary
-      ? `CONNECTED as @${ghUserSummary.login}${ghUserSummary.name ? ` (${ghUserSummary.name})` : ''}`
-      : 'NOT CONNECTED (public repo reads still work)'
-  } | gh CLI: ${ghCliPath ? 'ready' : 'unavailable'}
-- Toolchains: Antigravity CLI (ready) | Godot 4.3 (${godotBin ? 'ready' : 'unavailable'}) | CMake/Ninja (${cmakeBin ? 'ready' : 'unavailable'}) | Kotlin 2.0 (${kotlincBin ? 'ready' : 'unavailable'}) | Neo 4 Python Engine + Disk KB (ready) | Blender CLI (${blenderBin ? 'ready' : 'pure-Python OBJ fallback'}) | FFmpeg (${hasFfmpeg ? 'ready' : 'unavailable'})
-- Active Workspace "${activeWsId}": ${activeWsScan.files.length} file(s)${
-    activeWsScan.files.length > 0
-      ? ` (${activeWsScan.files
-          .slice(0, 15)
-          .map((f) => f.path)
-          .join(', ')})`
-      : ''
-  }`;
+  const hasFfmpeg = needsEnvDetails && (fs.existsSync('/usr/bin/ffmpeg') || fs.existsSync('/usr/local/bin/ffmpeg'));
+  const godotBin = needsEnvDetails ? getGodotBinary() : null;
+  const cmakeBin = needsEnvDetails ? getCmakeBinary() : null;
+  const kotlincBin = needsEnvDetails ? getKotlinBinary() : null;
+
+  const LIVE_ENV_CONTEXT = needsEnvDetails
+    ? `ENV (${FOLIO_CURRENT_VERSION}): RAM ${getAvailableRamMb()}/${getMemInfoStats().totalRamMb} MB | GitHub ${
+        ghUserSummary ? `@${ghUserSummary.login}` : 'public'
+      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files`
+    : `WS "${activeWsId}": ${activeWsScan.files.length} file(s)`;
 
   const creativeIntents = detectCreativeIntents(messages);
   const anyCreativeIntent =
@@ -1399,15 +1592,31 @@ LIVE ENVIRONMENT STATE:
     creativeIntents.hybrid ||
     creativeIntents.evo;
 
-  const normalizedSharedSessions =
-    typeof sharedSessionsContext === 'string'
-      ? sharedSessionsContext.trim()
-      : Array.isArray(sharedSessionsContext) && sharedSessionsContext.length > 0
-        ? JSON.stringify(sharedSessionsContext)
-        : '';
+  // Strip Folio JSON wrapper bloat from cross-session context — pass concise plain-text summaries instead of JSON objects
+  let normalizedSharedSessions = '';
+  if (typeof sharedSessionsContext === 'string') {
+    normalizedSharedSessions = sharedSessionsContext.trim();
+  } else if (Array.isArray(sharedSessionsContext) && sharedSessionsContext.length > 0) {
+    normalizedSharedSessions = sharedSessionsContext
+      .map((item) => {
+        if (!item || typeof item !== 'object') return String(item || '').trim();
+        const s = item as {
+          title?: string;
+          recentMessages?: Array<{ role?: string; snippet?: string }>;
+        };
+        const msgsText = Array.isArray(s.recentMessages)
+          ? s.recentMessages
+              .map((rm) => `${rm.role === 'model' ? 'Model' : 'User'}: ${(rm.snippet || '').trim()}`)
+              .join(' | ')
+          : '';
+        return msgsText ? `- ${s.title || 'Session'}: ${msgsText}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
   const sessionPrivacyContext =
     !isIncognito && normalizedSharedSessions.length > 0
-      ? `\n\nSHARED SESSIONS CONTEXT (explicitly permitted by user):\n${normalizedSharedSessions.slice(0, 18000)}`
+      ? `\n\nSHARED SESSIONS:\n${normalizedSharedSessions.slice(0, 14000)}`
       : '';
 
   const IMMERSIVE_PURE_CODE_DIRECTIVE = immersivePureCode
@@ -1437,8 +1646,6 @@ Write your substantive response strictly as clean, executable, well-commented co
   if (anyCreativeIntent) {
     conditionalGuides.push(CREATIVE_ENGINE_PIPELINE_GUIDE);
   }
-  const latestUserText =
-    [...messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
   if (
     /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|stopmotion|pixelart|evo|threejs|liquidmotion|liquiddrop|pixelmotion|motiondrop|neo\s*4|docs?|documentation|kb|shard)\b/i.test(
       latestUserText
@@ -1535,7 +1742,7 @@ Write your substantive response strictly as clean, executable, well-commented co
     const interChunkTimeoutMs = 45_000;
 
     if (cfg.model === 'gemini-omni-1.2-flash') {
-      const omniPrompt = messages
+      const omniPrompt = budgetedMessages
         .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`)
         .join('\n\n');
       const interaction = await ai.interactions.create({
@@ -1681,6 +1888,7 @@ Write your substantive response strictly as clean, executable, well-commented co
                         : await executeChatToolCall(call.name!, callArgs, {
                             ghToken,
                             activeWorkspaceId: activeWsId,
+                            threadId,
                           });
                       onEvent({
                         type: 'tool_result',
@@ -1952,6 +2160,7 @@ Write your substantive response strictly as clean, executable, well-commented co
             : await executeChatToolCall(call.name, callArgs, {
                 ghToken,
                 activeWorkspaceId: activeWsId,
+                threadId,
               });
           const toolDurationMs = Date.now() - toolStartedAt;
 
@@ -2079,6 +2288,7 @@ Write your substantive response strictly as clean, executable, well-commented co
 
 app.post('/api/chat/stream', async (req: Request, res: Response) => {
   const {
+    threadId,
     messages,
     modelId,
     neoMode,
@@ -2095,6 +2305,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     semanticEngineEnabled,
     metaScriptingEnabled,
   } = req.body as {
+    threadId?: string;
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
     neoMode?: 'llm' | 'rule';
@@ -2149,6 +2360,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
   try {
     await runFolioChatPipeline({
+      threadId,
       messages,
       modelId,
       neoMode,
@@ -2181,6 +2393,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
 app.post('/api/chat/complete', async (req: Request, res: Response) => {
   const {
+    threadId,
     messages,
     modelId,
     neoMode,
@@ -2197,6 +2410,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
     semanticEngineEnabled,
     metaScriptingEnabled,
   } = req.body as {
+    threadId?: string;
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
     neoMode?: 'llm' | 'rule';
@@ -2242,6 +2456,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
 
   try {
     await runFolioChatPipeline({
+      threadId,
       messages,
       modelId,
       neoMode,
@@ -4117,6 +4332,181 @@ app.delete('/api/workspace/:id/file', async (req: Request, res: Response) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Folio SQLite + FTS5 Database File Store & Overflow Thread Memory Endpoints
+// ---------------------------------------------------------------------------
+app.post('/api/db/files', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as {
+      id?: string;
+      threadId?: string;
+      workspaceId?: string;
+      workspacePath?: string;
+      name?: string;
+      mimeType?: string;
+      sizeBytes?: number;
+      isText?: boolean;
+      textContent?: string;
+      base64Data?: string;
+    };
+    if (!body?.name) {
+      res.status(400).json({ error: 'name is required.' });
+      return;
+    }
+    const meta = storeFileInDb({
+      id: body.id,
+      threadId: body.threadId,
+      workspaceId: body.workspaceId,
+      workspacePath: body.workspacePath,
+      name: body.name,
+      mimeType: body.mimeType || 'application/octet-stream',
+      sizeBytes: body.sizeBytes,
+      isText: Boolean(body.isText),
+      textContent: body.textContent,
+      base64Data: body.base64Data,
+    });
+    res.json({ ok: true, file: meta });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed storing file in Folio DB.' });
+  }
+});
+
+app.post('/api/db/files/upload', async (req: Request, res: Response) => {
+  try {
+    const wsId = sanitizeWorkspaceId(
+      typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'folio-sandbox-1'
+    );
+    const threadId = typeof req.query.threadId === 'string' ? req.query.threadId : 'global';
+    const rawName = typeof req.query.name === 'string' ? req.query.name : 'upload.bin';
+    const mimeType = typeof req.query.mimeType === 'string' ? req.query.mimeType : 'application/octet-stream';
+    const isText = req.query.isText === '1' || req.query.isText === 'true' || isProbablyTextFile(rawName);
+    const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.bin';
+    const relPath = `db-files/${Date.now()}-${safeName}`;
+    const workspaceDir = getWorkspaceDir(wsId);
+    const fullPath = resolveWorkspaceFilePath(workspaceDir, relPath);
+
+    const contentLengthHeader = Number(req.headers['content-length'] || '0');
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > MAX_LARGE_UPLOAD_BYTES) {
+      res.status(413).json({ error: 'File exceeds 200 MB upload limit.' });
+      return;
+    }
+
+    await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+    const chunks: Buffer[] = [];
+    let bufferedSize = 0;
+
+    await new Promise<void>((resolve, reject) => {
+      const writeStream = fs.createWriteStream(fullPath);
+      let received = 0;
+      let aborted = false;
+
+      const fail = (err: Error) => {
+        if (aborted) return;
+        aborted = true;
+        req.unpipe(writeStream);
+        writeStream.destroy();
+        fs.promises.rm(fullPath, { force: true }).catch(() => {});
+        reject(err);
+      };
+
+      req.on('data', (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_LARGE_UPLOAD_BYTES) {
+          fail(new Error('File exceeds 200 MB upload limit.'));
+          return;
+        }
+        if (bufferedSize + chunk.length <= 8 * 1024 * 1024) {
+          chunks.push(chunk);
+          bufferedSize += chunk.length;
+        }
+      });
+      req.on('error', fail);
+      writeStream.on('error', fail);
+      writeStream.on('finish', () => {
+        if (!aborted) resolve();
+      });
+      req.pipe(writeStream);
+    });
+
+    const stat = await fs.promises.stat(fullPath);
+    const smallBuf = stat.size <= 8 * 1024 * 1024 ? Buffer.concat(chunks) : undefined;
+    const meta = storeFileInDb({
+      threadId,
+      workspaceId: wsId,
+      workspacePath: relPath,
+      name: rawName,
+      mimeType,
+      sizeBytes: stat.size,
+      isText,
+      buffer: smallBuf,
+    });
+
+    res.json({ ok: true, file: meta });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to upload file to Folio DB.';
+    res.status(msg.includes('200 MB') ? 413 : 400).json({ error: msg });
+  }
+});
+
+app.get('/api/db/files', (req: Request, res: Response) => {
+  const threadId = typeof req.query.threadId === 'string' ? req.query.threadId : undefined;
+  const files = listStoredFiles(threadId);
+  res.json({ ok: true, files });
+});
+
+app.get('/api/db/files/:id', (req: Request, res: Response) => {
+  const meta = getStoredFileMeta(String(req.params.id || ''));
+  if (!meta) {
+    res.status(404).json({ error: 'Stored file not found.' });
+    return;
+  }
+  res.json({ ok: true, file: meta });
+});
+
+app.get('/api/db/files/:id/content', (req: Request, res: Response) => {
+  const fileId = String(req.params.id || '');
+  const queryText = typeof req.query.q === 'string' ? req.query.q : undefined;
+  const startOffset = typeof req.query.startOffset === 'string' ? Number(req.query.startOffset) : undefined;
+  const maxChars = typeof req.query.maxChars === 'string' ? Number(req.query.maxChars) : undefined;
+
+  if (queryText !== undefined || startOffset !== undefined || maxChars !== undefined) {
+    const slice = readStoredFileSlice(fileId, { startOffset, maxChars, query: queryText });
+    if (!slice) {
+      res.status(404).json({ error: 'Stored file not found.' });
+      return;
+    }
+    res.json({ ok: true, ...slice });
+    return;
+  }
+
+  const found = getStoredFileBinary(fileId);
+  if (!found) {
+    res.status(404).json({ error: 'Stored file not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', found.meta.mimeType || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `inline; filename="${found.meta.name.replace(/["\\]/g, '_')}"`
+  );
+  res.send(found.data);
+});
+
+app.get('/api/db/memory/:threadId', (req: Request, res: Response) => {
+  const threadId = String(req.params.threadId || '');
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  const stats = getThreadArchiveStats(threadId);
+  if (q) {
+    const hits = searchArchivedMemory(threadId, q, 8);
+    res.json({ ok: true, threadId, ...stats, matches: hits });
+    return;
+  }
+  const startTurn = typeof req.query.startTurn === 'string' ? Number(req.query.startTurn) : 0;
+  const endTurn = typeof req.query.endTurn === 'string' ? Number(req.query.endTurn) : startTurn + 15;
+  const turns = readArchivedTurnRange(threadId, startTurn, endTurn);
+  res.json({ ok: true, threadId, ...stats, turns });
+});
+
 async function executeWorkspaceScript(
   workspaceDir: string,
   opts: {
@@ -5898,6 +6288,413 @@ app.post('/api/github/push', async (req: Request, res: Response) => {
   }
 });
 
+const SYNC_APP_EXCLUDED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.folio-data',
+  '.aistudio',
+  'coverage',
+  '.next',
+  '__pycache__',
+]);
+
+async function collectAppRootFilesForGitHub(
+  dir: string,
+  relPrefix = '',
+  out: Array<{ relPath: string; fullPath: string; size: number }> = []
+): Promise<Array<{ relPath: string; fullPath: string; size: number }>> {
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const name = entry.name;
+    if (SYNC_APP_EXCLUDED_DIRS.has(name)) continue;
+    if (name === '.DS_Store' || name.endsWith('.log')) continue;
+    if (name.startsWith('.env') && name !== '.env.example') continue;
+
+    const fullPath = path.join(dir, name);
+    const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+
+    if (entry.isDirectory()) {
+      await collectAppRootFilesForGitHub(fullPath, relPath, out);
+    } else if (entry.isFile()) {
+      const stat = await fs.promises.stat(fullPath);
+      if (stat.size <= 1536 * 1024) {
+        out.push({ relPath, fullPath, size: stat.size });
+      }
+    }
+  }
+  return out;
+}
+
+async function pushAppRootToGitHubRepo(
+  token: string,
+  owner: string,
+  repo: string,
+  requestedBranch?: string,
+  commitMessage?: string
+): Promise<{ branch: string; commitSha: string; commitUrl: string; pushedCount: number }> {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'Folio-Studio',
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+
+  const repoRes = await fetch(repoBase, { headers });
+  if (!repoRes.ok) {
+    const errTxt = await repoRes.text();
+    throw new Error(`Repository lookup failed (${repoRes.status}): ${errTxt}`);
+  }
+  const repoMeta = (await repoRes.json()) as { default_branch?: string; html_url?: string };
+  const defaultBranch = repoMeta.default_branch || 'main';
+  const targetBranch = (requestedBranch || defaultBranch).trim();
+
+  let parentCommitSha: string | null = null;
+  let baseTreeSha: string | null = null;
+  let refExists = false;
+
+  const refRes = await fetch(`${repoBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`, { headers });
+  if (refRes.ok) {
+    const refJson = (await refRes.json()) as { object?: { sha?: string } };
+    parentCommitSha = refJson.object?.sha || null;
+    refExists = Boolean(parentCommitSha);
+  } else if (targetBranch !== defaultBranch) {
+    const defRefRes = await fetch(`${repoBase}/git/ref/heads/${encodeURIComponent(defaultBranch)}`, { headers });
+    if (defRefRes.ok) {
+      const defJson = (await defRefRes.json()) as { object?: { sha?: string } };
+      parentCommitSha = defJson.object?.sha || null;
+    }
+  }
+
+  if (!parentCommitSha) {
+    const initRes = await fetch(`${repoBase}/contents/README.md`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        message: 'Initialize repository from Folio Studio',
+        content: Buffer.from(`# ${repo}\n`, 'utf8').toString('base64'),
+        branch: targetBranch,
+      }),
+    });
+    if (!initRes.ok) {
+      const initErr = await initRes.text();
+      throw new Error(`Could not initialize empty repository (${initRes.status}): ${initErr}`);
+    }
+    const initJson = (await initRes.json()) as { commit?: { sha?: string } };
+    parentCommitSha = initJson.commit?.sha || null;
+    refExists = true;
+  }
+
+  if (parentCommitSha) {
+    const commitRes = await fetch(`${repoBase}/git/commits/${encodeURIComponent(parentCommitSha)}`, { headers });
+    if (commitRes.ok) {
+      const commitJson = (await commitRes.json()) as { tree?: { sha?: string } };
+      baseTreeSha = commitJson.tree?.sha || null;
+    }
+  }
+
+  const files = await collectAppRootFilesForGitHub(__dirname);
+  if (files.length === 0) {
+    throw new Error('No source files found in app root to sync.');
+  }
+
+  const treeEntries: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
+  const BATCH_SIZE = 8;
+  for (let i = 0; i < files.length; i += BATCH_SIZE) {
+    const chunk = files.slice(i, i + BATCH_SIZE);
+    const uploaded = await Promise.all(
+      chunk.map(async (file) => {
+        const rawBytes = await fs.promises.readFile(file.fullPath);
+        const blobRes = await fetch(`${repoBase}/git/blobs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            content: rawBytes.toString('base64'),
+            encoding: 'base64',
+          }),
+        });
+        if (!blobRes.ok) {
+          const blobErr = await blobRes.text();
+          throw new Error(`Failed uploading "${file.relPath}" (${blobRes.status}): ${blobErr}`);
+        }
+        const blobJson = (await blobRes.json()) as { sha: string };
+        return {
+          path: file.relPath,
+          mode: '100644' as const,
+          type: 'blob' as const,
+          sha: blobJson.sha,
+        };
+      })
+    );
+    treeEntries.push(...uploaded);
+  }
+
+  const treeRes = await fetch(`${repoBase}/git/trees`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ...(baseTreeSha ? { base_tree: baseTreeSha } : {}),
+      tree: treeEntries,
+    }),
+  });
+  if (!treeRes.ok) {
+    const treeErr = await treeRes.text();
+    throw new Error(`Git tree creation failed (${treeRes.status}): ${treeErr}`);
+  }
+  const treeJson = (await treeRes.json()) as { sha: string };
+
+  const msgText = (commitMessage || 'Sync Folio Studio source and .devcontainer config').trim();
+  const newCommitRes = await fetch(`${repoBase}/git/commits`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      message: msgText,
+      tree: treeJson.sha,
+      parents: parentCommitSha ? [parentCommitSha] : [],
+    }),
+  });
+  if (!newCommitRes.ok) {
+    const commitErr = await newCommitRes.text();
+    throw new Error(`Git commit failed (${newCommitRes.status}): ${commitErr}`);
+  }
+  const newCommitJson = (await newCommitRes.json()) as { sha: string; html_url?: string };
+
+  if (refExists) {
+    const patchRes = await fetch(`${repoBase}/git/refs/heads/${encodeURIComponent(targetBranch)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ sha: newCommitJson.sha, force: false }),
+    });
+    if (!patchRes.ok) {
+      const patchErr = await patchRes.text();
+      throw new Error(`Branch push failed (${patchRes.status}): ${patchErr}`);
+    }
+  } else {
+    const createRefRes = await fetch(`${repoBase}/git/refs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ref: `refs/heads/${targetBranch}`,
+        sha: newCommitJson.sha,
+      }),
+    });
+    if (!createRefRes.ok) {
+      const refErr = await createRefRes.text();
+      throw new Error(`Branch creation failed (${createRefRes.status}): ${refErr}`);
+    }
+  }
+
+  const repoUrl = repoMeta.html_url || `https://github.com/${owner}/${repo}`;
+  return {
+    branch: targetBranch,
+    commitSha: newCommitJson.sha,
+    commitUrl: newCommitJson.html_url || `${repoUrl}/commit/${newCommitJson.sha}`,
+    pushedCount: treeEntries.length,
+  };
+}
+
+app.get('/api/github/codespaces', async (req: Request, res: Response) => {
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ error: 'Not connected to GitHub.' });
+    return;
+  }
+
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Folio-Studio',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+
+  try {
+    const listRes = await fetch('https://api.github.com/user/codespaces', { headers });
+    const oauthScopes = listRes.headers.get('x-oauth-scopes');
+    const acceptedPermissions = listRes.headers.get('x-accepted-github-permissions');
+    const listBodyText = await listRes.text();
+    let listJson: Record<string, unknown> = {};
+    try {
+      listJson = JSON.parse(listBodyText) as Record<string, unknown>;
+    } catch {
+      listJson = { message: listBodyText };
+    }
+
+    let machines: unknown = undefined;
+    let machinesStatus: number | undefined = undefined;
+    const rawRepo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+    if (rawRepo) {
+      const parsed = parseGitHubRepoSpec(rawRepo);
+      const mRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/codespaces/machines`,
+        { headers }
+      );
+      machinesStatus = mRes.status;
+      if (mRes.ok) {
+        const mData = (await mRes.json()) as { machines?: unknown[] };
+        machines = mData.machines || [];
+      } else {
+        machines = { errorStatus: mRes.status, error: await mRes.text() };
+      }
+    }
+
+    res.status(listRes.ok ? 200 : listRes.status).json({
+      ok: listRes.ok,
+      status: listRes.status,
+      oauthScopes: oauthScopes ? oauthScopes.split(',').map((s) => s.trim()).filter(Boolean) : [],
+      acceptedPermissions,
+      codespaces: Array.isArray(listJson.codespaces) ? listJson.codespaces : [],
+      totalCount: typeof listJson.total_count === 'number' ? listJson.total_count : undefined,
+      error: !listRes.ok ? (listJson.message as string | undefined) || listBodyText : undefined,
+      machinesStatus,
+      machines,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to query GitHub Codespaces.' });
+  }
+});
+
+app.post('/api/github/codespaces/create', async (req: Request, res: Response) => {
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ error: 'Not connected to GitHub.' });
+    return;
+  }
+
+  const {
+    repo: rawRepo,
+    ref: reqRef,
+    machine: reqMachine,
+    idleTimeoutMinutes,
+    retentionPeriodMinutes,
+    displayName,
+    syncAppRoot,
+    commitMessage,
+  } = req.body as {
+    repo?: string;
+    ref?: string;
+    machine?: string;
+    idleTimeoutMinutes?: number;
+    retentionPeriodMinutes?: number;
+    displayName?: string;
+    syncAppRoot?: boolean;
+    commitMessage?: string;
+  };
+
+  if (!rawRepo || !rawRepo.trim()) {
+    res.status(400).json({ error: 'Target GitHub repository ("owner/repo") is required.' });
+    return;
+  }
+
+  try {
+    const parsed = parseGitHubRepoSpec(rawRepo, reqRef);
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Folio-Studio',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const repoBase = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+    let synced: { branch: string; commitSha: string; commitUrl: string; pushedCount: number } | undefined;
+    if (syncAppRoot) {
+      synced = await pushAppRootToGitHubRepo(token, parsed.owner, parsed.repo, parsed.branch, commitMessage);
+    }
+
+    let targetRef = parsed.branch || synced?.branch;
+    if (!targetRef) {
+      const repoRes = await fetch(repoBase, { headers });
+      if (!repoRes.ok) {
+        const errTxt = await repoRes.text();
+        res.status(repoRes.status).json({ error: `Repository lookup failed (${repoRes.status}): ${errTxt}` });
+        return;
+      }
+      const meta = (await repoRes.json()) as { default_branch?: string };
+      targetRef = meta.default_branch || 'main';
+    }
+
+    let chosenMachine = reqMachine?.trim();
+    if (!chosenMachine) {
+      const machinesRes = await fetch(`${repoBase}/codespaces/machines?ref=${encodeURIComponent(targetRef)}`, { headers });
+      if (machinesRes.ok) {
+        const mJson = (await machinesRes.json()) as { machines?: Array<{ name: string; cpus?: number; memory_in_bytes?: number }> };
+        const available = mJson.machines || [];
+        const preferred =
+          available.find((m) => m.name === 'basicLinux32gb') ||
+          available.find((m) => m.name === 'standardLinux32gb') ||
+          available[0];
+        if (preferred) {
+          chosenMachine = preferred.name;
+        }
+      }
+    }
+
+    const clampedIdle =
+      typeof idleTimeoutMinutes === 'number' && Number.isFinite(idleTimeoutMinutes)
+        ? Math.min(240, Math.max(5, Math.round(idleTimeoutMinutes)))
+        : 240;
+
+    const createPayload: Record<string, unknown> = {
+      ref: targetRef,
+      idle_timeout_minutes: clampedIdle,
+      display_name: (displayName || 'Folio Studio').trim().slice(0, 48),
+      ...(chosenMachine ? { machine: chosenMachine } : {}),
+      ...(typeof retentionPeriodMinutes === 'number' && Number.isFinite(retentionPeriodMinutes)
+        ? { retention_period_minutes: Math.max(0, Math.round(retentionPeriodMinutes)) }
+        : {}),
+    };
+
+    const csRes = await fetch(`${repoBase}/codespaces`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(createPayload),
+    });
+    const oauthScopes = csRes.headers.get('x-oauth-scopes');
+    const acceptedPermissions = csRes.headers.get('x-accepted-github-permissions');
+    const csBodyText = await csRes.text();
+    let csJson: Record<string, unknown> = {};
+    try {
+      csJson = JSON.parse(csBodyText) as Record<string, unknown>;
+    } catch {
+      csJson = { message: csBodyText };
+    }
+
+    if (!csRes.ok) {
+      res.status(csRes.status).json({
+        ok: false,
+        status: csRes.status,
+        oauthScopes: oauthScopes ? oauthScopes.split(',').map((s) => s.trim()).filter(Boolean) : [],
+        acceptedPermissions,
+        synced,
+        error: (csJson.message as string | undefined) || csBodyText,
+        details: csJson,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      synced,
+      codespace: {
+        id: csJson.id,
+        name: csJson.name,
+        displayName: csJson.display_name,
+        state: csJson.state,
+        webUrl: csJson.web_url,
+        machine: csJson.machine,
+        gitStatus: csJson.git_status,
+        idleTimeoutMinutes: csJson.idle_timeout_minutes,
+        createdAt: csJson.created_at,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'GitHub Codespace creation failed.';
+    res.status(400).json({ ok: false, error: msg });
+  }
+});
+
 // ===========================================================================
 // Live Chat Tooling Helpers (GitHub + Workspace Awareness & Direct Execution)
 // ===========================================================================
@@ -6540,13 +7337,66 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
         required: ['query'],
       },
     },
+    {
+      name: 'memory_archive_search',
+      description:
+        'Search or read earlier overflow conversation turns archived in Folio SQLite FTS5 database when a long thread approaches or passes Gemini 4\'s 1M token window.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          query: {
+            type: Type.STRING,
+            description: 'Keywords to search archived turns in the active thread.',
+          },
+          startTurn: {
+            type: Type.INTEGER,
+            description: 'Optional starting turn index (0-based) to read an exact range instead of keyword search.',
+          },
+          endTurn: {
+            type: Type.INTEGER,
+            description: 'Optional ending turn index (inclusive) when reading by range.',
+          },
+          threadId: {
+            type: Type.STRING,
+            description: 'Optional thread ID override (defaults to active thread).',
+          },
+        },
+      },
+    },
+    {
+      name: 'folio_db_read_file',
+      description:
+        'Inspect metadata, search matching chunks, or read text slices of any file stored in Folio\'s SQLite database by its fileId (so huge files never bloat chat history or exports).',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          fileId: {
+            type: Type.STRING,
+            description: 'Database file ID (e.g. dbFileId shown in file reference).',
+          },
+          query: {
+            type: Type.STRING,
+            description: 'Optional FTS5 search query to jump straight to relevant chunks inside the stored file.',
+          },
+          startOffset: {
+            type: Type.INTEGER,
+            description: 'Optional character offset (default 0).',
+          },
+          maxChars: {
+            type: Type.INTEGER,
+            description: 'Optional max characters to read (default 24000, max 48000).',
+          },
+        },
+        required: ['fileId'],
+      },
+    },
   ];
 }
 
 async function executeChatToolCall(
   name: string,
   args: Record<string, unknown>,
-  ctx: { ghToken: string | null; activeWorkspaceId: string }
+  ctx: { ghToken: string | null; activeWorkspaceId: string; threadId?: string }
 ): Promise<Record<string, unknown>> {
   const strArg = (key: string): string =>
     typeof args[key] === 'string' ? (args[key] as string).trim() : '';
@@ -7232,6 +8082,60 @@ async function executeChatToolCall(
             content: h.content.slice(0, 1600),
           })),
           ...(includeChangelog ? { changelogs: FOLIO_CHANGELOGS } : {}),
+        };
+      }
+
+      case 'memory_archive_search': {
+        const targetThread = strArg('threadId') || ctx.threadId || '';
+        if (!targetThread) {
+          return { error: 'No active threadId provided for memory archive lookup.' };
+        }
+        const stats = getThreadArchiveStats(targetThread);
+        const q = strArg('query');
+        if (typeof args.startTurn === 'number') {
+          const turns = readArchivedTurnRange(
+            targetThread,
+            args.startTurn,
+            typeof args.endTurn === 'number' ? args.endTurn : args.startTurn + 8
+          );
+          return { ok: true, threadId: targetThread, ...stats, turns };
+        }
+        const matches = searchArchivedMemory(targetThread, q, 6);
+        return {
+          ok: true,
+          threadId: targetThread,
+          ...stats,
+          matches: matches.map((m) => ({
+            turnIndex: m.turnIndex,
+            role: m.role,
+            content: m.content.slice(0, 2400),
+          })),
+        };
+      }
+
+      case 'folio_db_read_file': {
+        const fileId = strArg('fileId');
+        if (!fileId) return { error: 'fileId is required.' };
+        const res = readStoredFileSlice(fileId, {
+          query: strArg('query') || undefined,
+          startOffset: typeof args.startOffset === 'number' ? args.startOffset : undefined,
+          maxChars: typeof args.maxChars === 'number' ? args.maxChars : undefined,
+        });
+        if (!res) return { error: `Stored file "${fileId}" not found in Folio DB.` };
+        return {
+          ok: true,
+          file: {
+            id: res.meta.id,
+            name: res.meta.name,
+            mimeType: res.meta.mimeType,
+            sizeBytes: res.meta.sizeBytes,
+            sha256: res.meta.sha256,
+          },
+          totalBytes: res.totalBytes,
+          startOffset: res.startOffset,
+          nextOffset: res.nextOffset,
+          hasMore: res.hasMore,
+          ...(res.matches ? { matches: res.matches } : { content: res.content }),
         };
       }
 

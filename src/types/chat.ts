@@ -114,6 +114,9 @@ export interface TextAnimationPreset {
 
 export interface ChatAttachment {
   id: string;
+  dbFileId?: string;
+  sha256?: string;
+  storage?: 'folio-db' | 'workspace' | 'link';
   name: string;
   mimeType: string;
   size: number;

@@ -106,6 +106,66 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStoredFileRecord(data, userId, fileId) {
+      return data.keys().hasAll(['id', 'ownerId', 'threadId', 'name', 'mimeType', 'sizeBytes', 'sha256', 'isText', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'threadId', 'name', 'mimeType', 'sizeBytes', 'sha256', 'isText', 'workspacePath', 'summary', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == fileId
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.threadId is string
+        && isValidId(data.threadId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 256
+        && data.mimeType is string
+        && data.mimeType.size() >= 1
+        && data.mimeType.size() <= 128
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 209715200
+        && data.sha256 is string
+        && data.sha256.size() >= 16
+        && data.sha256.size() <= 128
+        && data.isText is bool
+        && (!data.keys().hasAny(['workspacePath']) || (data.workspacePath is string && data.workspacePath.size() <= 512))
+        && (!data.keys().hasAny(['summary']) || (data.summary is string && data.summary.size() <= 4000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArchivedMemoryChunk(data, userId, memoryId) {
+      return data.keys().hasAll(['id', 'ownerId', 'threadId', 'turnStart', 'turnEnd', 'digest', 'keywords', 'tokenEstimate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'threadId', 'turnStart', 'turnEnd', 'digest', 'keywords', 'tokenEstimate', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == memoryId
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.threadId is string
+        && isValidId(data.threadId)
+        && data.turnStart is int
+        && data.turnStart >= 0
+        && data.turnEnd is int
+        && data.turnEnd >= data.turnStart
+        && data.digest is string
+        && data.digest.size() >= 1
+        && data.digest.size() <= 32000
+        && data.keywords is string
+        && data.keywords.size() <= 1000
+        && data.tokenEstimate is int
+        && data.tokenEstimate >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -180,6 +240,63 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'parametersJson', 'handlerCode', 'enabled', 'updatedAt']);
 
         allow delete: if isValidId(userId) && isValidId(toolId) && isVerifiedUser() && isOwner(userId);
+      }
+
+      match /files/{fileId} {
+        allow get: if isValidId(userId) && isValidId(fileId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(fileId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidStoredFileRecord(incoming(), userId, fileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && isValidId(fileId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidStoredFileRecord(incoming(), userId, fileId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().sha256 == existing().sha256
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['threadId', 'name', 'mimeType', 'sizeBytes', 'isText', 'workspacePath', 'summary', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(fileId) && isVerifiedUser() && isOwner(userId);
+      }
+
+      match /memory/{memoryId} {
+        allow get: if isValidId(userId) && isValidId(memoryId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidArchivedMemoryChunk(incoming(), userId, memoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && isValidId(memoryId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidArchivedMemoryChunk(incoming(), userId, memoryId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().threadId == existing().threadId
+          && incoming().turnStart == existing().turnStart
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['turnEnd', 'digest', 'keywords', 'tokenEstimate', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(memoryId) && isVerifiedUser() && isOwner(userId);
       }
     }
   }

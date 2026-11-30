@@ -950,14 +950,18 @@ export const MessageItem: React.FC<MessageItemProps> = ({
       <article className="group flex flex-col items-end gap-1.5">
         {message.attachments && message.attachments.length > 0 && (
           <div className="flex flex-wrap justify-end gap-2 max-w-[85%]">
-            {message.attachments.map((att) =>
-              !att.isText && att.previewUrl ? (
+            {message.attachments.map((att) => {
+              const dbContentUrl = att.dbFileId
+                ? `/api/db/files/${encodeURIComponent(att.dbFileId)}/content`
+                : undefined;
+              const imgSrc = !att.isText ? att.previewUrl || dbContentUrl : undefined;
+              return imgSrc ? (
                 <div
                   key={att.id}
                   className="overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2f2f2f] max-w-[220px]"
                 >
                   <img
-                    src={att.previewUrl}
+                    src={imgSrc}
                     alt={att.name}
                     referrerPolicy="no-referrer"
                     className={`max-h-44 w-auto object-cover ${
@@ -966,15 +970,19 @@ export const MessageItem: React.FC<MessageItemProps> = ({
                   />
                 </div>
               ) : (
-                <div
+                <a
                   key={att.id}
-                  className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2f2f2f] text-xs text-[#0d0d0d] dark:text-[#ececec]"
+                  href={dbContentUrl || att.linkUrl || undefined}
+                  target={dbContentUrl || att.linkUrl ? '_blank' : undefined}
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2f2f2f] text-xs text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-200/60 dark:hover:bg-white/10 transition-colors"
+                  title={att.dbFileId ? `Stored in Folio DB (${att.dbFileId})` : att.name}
                 >
                   <FileText className="w-3.5 h-3.5 text-neutral-500 dark:text-neutral-400 shrink-0" />
                   <span className="truncate max-w-[180px] font-medium">{att.name}</span>
-                </div>
-              )
-            )}
+                </a>
+              );
+            })}
           </div>
         )}
 
