@@ -12,6 +12,7 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
+import sodium from 'libsodium-wrappers';
 import {
   Behavior,
   Content,
@@ -6692,6 +6693,395 @@ app.post('/api/github/codespaces/create', async (req: Request, res: Response) =>
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'GitHub Codespace creation failed.';
     res.status(400).json({ ok: false, error: msg });
+  }
+});
+
+async function encryptGitHubCodespaceSecret(base64PublicKey: string, secretValue: string): Promise<string> {
+  await sodium.ready;
+  const binKey = sodium.from_base64(base64PublicKey, sodium.base64_variants.ORIGINAL);
+  const binSec = sodium.from_string(secretValue);
+  const encBytes = sodium.crypto_box_seal(binSec, binKey);
+  return sodium.to_base64(encBytes, sodium.base64_variants.ORIGINAL);
+}
+
+app.post('/api/github/codespaces/sync-secrets', async (req: Request, res: Response) => {
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    const expectedHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    try {
+      const originHost = new URL(originHeader).host;
+      if (expectedHost && originHost !== expectedHost.split(',')[0].trim()) {
+        res.status(403).json({ ok: false, error: 'Cross-origin secret sync request rejected.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+      return;
+    }
+  }
+
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: 'Not connected to GitHub.' });
+    return;
+  }
+
+  const geminiApiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+  if (!geminiApiKey) {
+    res.status(400).json({
+      ok: false,
+      error: 'GEMINI_API_KEY is not configured in server Secrets.',
+    });
+    return;
+  }
+
+  const { repo: rawRepo, target: reqTarget, codespaceName } = req.body as {
+    repo?: string;
+    target?: 'auto' | 'user' | 'repo';
+    codespaceName?: string;
+  };
+
+  if (!rawRepo || !rawRepo.trim()) {
+    res.status(400).json({ ok: false, error: 'Target GitHub repository ("owner/repo") is required.' });
+    return;
+  }
+
+  const target = reqTarget === 'user' || reqTarget === 'repo' ? reqTarget : 'auto';
+  if (codespaceName && !/^[a-zA-Z0-9_-]{3,80}$/.test(codespaceName.trim())) {
+    res.status(400).json({ ok: false, error: 'Invalid codespaceName format.' });
+    return;
+  }
+
+  try {
+    const parsed = parseGitHubRepoSpec(rawRepo);
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Folio-Studio',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const repoBase = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+    const repoRes = await fetch(repoBase, { headers });
+    if (!repoRes.ok) {
+      const errTxt = await repoRes.text();
+      res.status(repoRes.status).json({
+        ok: false,
+        error: `Repository lookup failed (${repoRes.status}): ${errTxt}`,
+      });
+      return;
+    }
+    const repoMeta = (await repoRes.json()) as { id: number; full_name?: string };
+    const repoId = repoMeta.id;
+
+    const attempts: Array<{ scope: 'user' | 'repo'; status: number; acceptedPermissions: string | null; error?: string }> = [];
+    let syncedScope: 'user' | 'repo' | null = null;
+
+    if (target === 'auto' || target === 'user') {
+      const userKeyRes = await fetch('https://api.github.com/user/codespaces/secrets/public-key', { headers });
+      const userKeyPerm = userKeyRes.headers.get('x-accepted-github-permissions');
+      if (userKeyRes.ok) {
+        const pubKey = (await userKeyRes.json()) as { key_id: string; key: string };
+        const encryptedValue = await encryptGitHubCodespaceSecret(pubKey.key, geminiApiKey);
+
+        const repoIds = new Set<number>([repoId]);
+        const existingReposRes = await fetch(
+          'https://api.github.com/user/codespaces/secrets/GEMINI_API_KEY/repositories',
+          { headers }
+        );
+        if (existingReposRes.ok) {
+          const existingJson = (await existingReposRes.json()) as { repositories?: Array<{ id: number }> };
+          for (const r of existingJson.repositories || []) {
+            if (typeof r.id === 'number') repoIds.add(r.id);
+          }
+        }
+
+        const putRes = await fetch('https://api.github.com/user/codespaces/secrets/GEMINI_API_KEY', {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            encrypted_value: encryptedValue,
+            key_id: pubKey.key_id,
+            selected_repository_ids: Array.from(repoIds),
+          }),
+        });
+        const putPerm = putRes.headers.get('x-accepted-github-permissions');
+        if (putRes.ok) {
+          syncedScope = 'user';
+          attempts.push({ scope: 'user', status: putRes.status, acceptedPermissions: putPerm });
+        } else {
+          attempts.push({
+            scope: 'user',
+            status: putRes.status,
+            acceptedPermissions: putPerm,
+            error: await putRes.text(),
+          });
+        }
+      } else {
+        attempts.push({
+          scope: 'user',
+          status: userKeyRes.status,
+          acceptedPermissions: userKeyPerm,
+          error: await userKeyRes.text(),
+        });
+      }
+    }
+
+    if (!syncedScope && (target === 'auto' || target === 'repo')) {
+      const repoKeyRes = await fetch(`${repoBase}/codespaces/secrets/public-key`, { headers });
+      const repoKeyPerm = repoKeyRes.headers.get('x-accepted-github-permissions');
+      if (repoKeyRes.ok) {
+        const pubKey = (await repoKeyRes.json()) as { key_id: string; key: string };
+        const encryptedValue = await encryptGitHubCodespaceSecret(pubKey.key, geminiApiKey);
+        const putRes = await fetch(`${repoBase}/codespaces/secrets/GEMINI_API_KEY`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            encrypted_value: encryptedValue,
+            key_id: pubKey.key_id,
+          }),
+        });
+        const putPerm = putRes.headers.get('x-accepted-github-permissions');
+        if (putRes.ok) {
+          syncedScope = 'repo';
+          attempts.push({ scope: 'repo', status: putRes.status, acceptedPermissions: putPerm });
+        } else {
+          attempts.push({
+            scope: 'repo',
+            status: putRes.status,
+            acceptedPermissions: putPerm,
+            error: await putRes.text(),
+          });
+        }
+      } else {
+        attempts.push({
+          scope: 'repo',
+          status: repoKeyRes.status,
+          acceptedPermissions: repoKeyPerm,
+          error: await repoKeyRes.text(),
+        });
+      }
+    }
+
+    if (!syncedScope) {
+      const lastStatus = attempts[attempts.length - 1]?.status || 403;
+      res.status(lastStatus).json({
+        ok: false,
+        secretName: 'GEMINI_API_KEY',
+        repo: repoMeta.full_name || `${parsed.owner}/${parsed.repo}`,
+        attempts,
+        error:
+          'GitHub denied writing Codespaces secrets. Ensure the token includes Codespaces user secrets (read/write) or repository Codespaces secrets (read/write).',
+      });
+      return;
+    }
+
+    let codespaceRestart: { name: string; previousState?: string; action: string } | undefined;
+    if (codespaceName && codespaceName.trim()) {
+      const csName = codespaceName.trim();
+      const csGetRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(csName)}`, { headers });
+      if (csGetRes.ok) {
+        const csData = (await csGetRes.json()) as { state?: string };
+        const prevState = csData.state;
+        if (prevState === 'Available') {
+          const stopRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(csName)}/stop`, {
+            method: 'POST',
+            headers,
+          });
+          if (stopRes.ok) {
+            await new Promise((r) => setTimeout(r, 1500));
+            const startRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(csName)}/start`, {
+              method: 'POST',
+              headers,
+            });
+            codespaceRestart = {
+              name: csName,
+              previousState: prevState,
+              action: startRes.ok ? 'restarted' : `stopped_start_status_${startRes.status}`,
+            };
+          } else {
+            codespaceRestart = {
+              name: csName,
+              previousState: prevState,
+              action: `stop_status_${stopRes.status}`,
+            };
+          }
+        } else if (prevState === 'Shutdown') {
+          const startRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(csName)}/start`, {
+            method: 'POST',
+            headers,
+          });
+          codespaceRestart = {
+            name: csName,
+            previousState: prevState,
+            action: startRes.ok ? 'started' : `start_status_${startRes.status}`,
+          };
+        } else {
+          codespaceRestart = {
+            name: csName,
+            previousState: prevState,
+            action: 'pending_provisioning_no_restart_needed_yet',
+          };
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      secretName: 'GEMINI_API_KEY',
+      scope: syncedScope,
+      repo: repoMeta.full_name || `${parsed.owner}/${parsed.repo}`,
+      attempts,
+      codespaceRestart,
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to sync Codespaces secret.',
+    });
+  }
+});
+
+app.post('/api/github/codespaces/recreate', async (req: Request, res: Response) => {
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    const expectedHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    try {
+      const originHost = new URL(originHeader).host;
+      if (expectedHost && originHost !== expectedHost.split(',')[0].trim()) {
+        res.status(403).json({ ok: false, error: 'Cross-origin Codespace recreate rejected.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+      return;
+    }
+  }
+
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: 'Not connected to GitHub.' });
+    return;
+  }
+
+  const {
+    repo: rawRepo,
+    ref: reqRef,
+    oldCodespaceName,
+    machine: reqMachine,
+    idleTimeoutMinutes,
+    displayName,
+    commitMessage,
+  } = req.body as {
+    repo?: string;
+    ref?: string;
+    oldCodespaceName?: string;
+    machine?: string;
+    idleTimeoutMinutes?: number;
+    displayName?: string;
+    commitMessage?: string;
+  };
+
+  if (!rawRepo || !rawRepo.trim()) {
+    res.status(400).json({ ok: false, error: 'Target GitHub repository ("owner/repo") is required.' });
+    return;
+  }
+  if (oldCodespaceName && !/^[a-zA-Z0-9_-]{3,80}$/.test(oldCodespaceName.trim())) {
+    res.status(400).json({ ok: false, error: 'Invalid oldCodespaceName format.' });
+    return;
+  }
+
+  try {
+    const parsed = parseGitHubRepoSpec(rawRepo, reqRef);
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Folio-Studio',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+
+    const synced = await pushAppRootToGitHubRepo(
+      token,
+      parsed.owner,
+      parsed.repo,
+      parsed.branch,
+      commitMessage || 'Add Blender, Godot, FFmpeg, CMake, Clang, MinGW, and Kotlin toolchains to devcontainer'
+    );
+
+    let deletedOld: { name: string; status: number; ok: boolean; error?: string } | undefined;
+    if (oldCodespaceName && oldCodespaceName.trim()) {
+      const delName = oldCodespaceName.trim();
+      const delRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(delName)}`, {
+        method: 'DELETE',
+        headers,
+      });
+      deletedOld = {
+        name: delName,
+        status: delRes.status,
+        ok: delRes.ok,
+        ...(!delRes.ok ? { error: await delRes.text() } : {}),
+      };
+      if (delRes.ok) {
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+
+    const repoBase = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+    const clampedIdle =
+      typeof idleTimeoutMinutes === 'number' && Number.isFinite(idleTimeoutMinutes)
+        ? Math.min(240, Math.max(5, Math.round(idleTimeoutMinutes)))
+        : 240;
+
+    const csRes = await fetch(`${repoBase}/codespaces`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ref: synced.branch,
+        idle_timeout_minutes: clampedIdle,
+        display_name: (displayName || 'Folio Studio').trim().slice(0, 48),
+        machine: reqMachine?.trim() || 'basicLinux32gb',
+      }),
+    });
+    const csBodyText = await csRes.text();
+    let csJson: Record<string, unknown> = {};
+    try {
+      csJson = JSON.parse(csBodyText) as Record<string, unknown>;
+    } catch {
+      csJson = { message: csBodyText };
+    }
+
+    if (!csRes.ok) {
+      res.status(csRes.status).json({
+        ok: false,
+        synced,
+        deletedOld,
+        error: (csJson.message as string | undefined) || csBodyText,
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      synced,
+      deletedOld,
+      codespace: {
+        id: csJson.id,
+        name: csJson.name,
+        displayName: csJson.display_name,
+        state: csJson.state,
+        webUrl: csJson.web_url,
+        machine: csJson.machine,
+        idleTimeoutMinutes: csJson.idle_timeout_minutes,
+        createdAt: csJson.created_at,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to recreate Codespace.',
+    });
   }
 });
 

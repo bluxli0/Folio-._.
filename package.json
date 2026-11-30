@@ -17,11 +17,13 @@
   "dependencies": {
     "@codesandbox/sandpack-react": "^2.20.0",
     "@google/genai": "latest",
+    "@types/libsodium-wrappers": "^0.7.14",
     "esbuild": "^0.25.0",
     "express": "^4.21.2",
     "firebase": "^11.4.0",
     "gifenc": "^1.0.3",
     "gsap": "^3.12.7",
+    "libsodium-wrappers": "^0.8.4",
     "lucide-react": "^0.475.0",
     "mermaid": "^11.4.1",
     "motion": "^12.4.7",

@@ -19,7 +19,7 @@
       "onAutoForward": "openBrowserOnce"
     }
   },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 ffmpeg clang mingw-w64 libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libsm6 libxext6 libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libasound2 && sudo mkdir -p /opt/folio-toolchains && sudo chown -R $(id -un):$(id -gn) /opt/folio-toolchains && python3 scripts/bootstrap_toolchains.py cmake msvc-cmake godot kotlinc blender && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
   "postStartCommand": "nohup npm run dev > /tmp/folio-dev.log 2>&1 &",
   "secrets": {
     "GEMINI_API_KEY": {
