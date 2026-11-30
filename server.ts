@@ -1600,7 +1600,7 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
 1. Match **Engine Studio Demo quality** every single time — NEVER output minimal 1-primitive placeholders! Always compose multi-layered atmospheric backdrops, multi-stop gradients (\`gradient\`, \`bayer4/bayer8\`, \`wetGlaze*\`), dynamic contact shadows & Marker Trick specular highlights, smooth easing or physics/IK kinematics, particle depth, storyboard camera framing, and matching math audio.
 2. Always call \`validate_creative_code\` before emitting your final JSON block.`;
 
-  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `FOLIO ${FOLIO_CURRENT_VERSION}: Supports \`evo\`, \`stopmotion\`, \`pixelart\`, \`threejs\`, \`liquidmotion\`, \`bbmodel\`, \`chart\`, \`quiz\`, \`html\`/\`tsx\`, plus DB memory/file tools (\`memory_archive_search\`, \`folio_db_read_file\`, \`workspace_*\`, \`folio_docs_lookup\`).`;
+  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `FOLIO ${FOLIO_CURRENT_VERSION}: Supports \`evo\`, \`stopmotion\`, \`pixelart\`, \`threejs\`, \`liquidmotion\`, \`bbmodel\`, \`chart\`, \`quiz\`, \`html\`/\`tsx\`, plus DB memory/file/GitHub tools (\`memory_archive_search\`, \`folio_db_read_file\`, \`workspace_*\`, \`github_list_codespaces\`, \`folio_docs_lookup\`).`;
 
   const ghCliPath = getGitHubCliBinary();
   const blenderBin = getBlenderBinary();
@@ -1620,8 +1620,9 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
       latestUserText
     );
 
-  const [ghUserSummary, activeWsScan] = await Promise.all([
+  const [ghUserSummary, ghCodespaces, activeWsScan] = await Promise.all([
     needsEnvDetails ? resolveChatGitHubUser(ghToken) : Promise.resolve(null),
+    needsEnvDetails ? resolveChatGitHubCodespaces(ghToken) : Promise.resolve([]),
     needsEnvDetails || (messages.some((m) => Boolean(m.attachments?.length)))
       ? scanWorkspaceFiles(getWorkspaceDir(activeWsId)).catch(() => ({
           files: [],
@@ -1649,10 +1650,21 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
     }
   }
 
+  const codespacesSummary =
+    needsEnvDetails && ghCodespaces.length > 0
+      ? ` | GitHub Codespaces: ${ghCodespaces
+          .slice(0, 4)
+          .map(
+            (cs) =>
+              `${cs.name} [${cs.state}, ${cs.repo}, ${cs.machine || 'linux'}, editor:${cs.webUrl}, app3000:${cs.port3000Url}]`
+          )
+          .join('; ')}`
+      : '';
+
   const LIVE_ENV_CONTEXT = needsEnvDetails
     ? `ENV (${FOLIO_CURRENT_VERSION} on ${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB free (Swap ${memNow.swapTotalMb} MB, ${cpuCount} CPU${diskSummary}) | GitHub ${
         ghUserSummary ? `@${ghUserSummary.login}` : 'public'
-      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files`
+      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files${codespacesSummary}`
     : `ENV (${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB | WS "${activeWsId}": ${activeWsScan.files.length} file(s)`;
 
   const creativeIntents = detectCreativeIntents(messages);
@@ -7254,8 +7266,87 @@ async function resolveChatGitHubUser(
   }
 }
 
+interface ChatGitHubCodespaceSummary {
+  name: string;
+  displayName?: string | null;
+  repo: string;
+  state: string;
+  machine?: string | null;
+  webUrl: string;
+  port3000Url: string;
+}
+
+const chatGitHubCodespacesCache = new Map<
+  string,
+  { codespaces: ChatGitHubCodespaceSummary[]; expiresAt: number }
+>();
+
+async function resolveChatGitHubCodespaces(
+  token: string | null
+): Promise<ChatGitHubCodespaceSummary[]> {
+  if (!token) return [];
+  const cacheKey = crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+  const cached = chatGitHubCodespacesCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.codespaces;
+  }
+
+  try {
+    const ghRes = await fetch('https://api.github.com/user/codespaces', {
+      signal: AbortSignal.timeout(2500),
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'Folio-Studio',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+    });
+    if (!ghRes.ok) {
+      chatGitHubCodespacesCache.set(cacheKey, { codespaces: [], expiresAt: Date.now() + 20_000 });
+      return [];
+    }
+    const data = (await ghRes.json()) as {
+      codespaces?: Array<{
+        name: string;
+        display_name?: string | null;
+        state?: string;
+        web_url?: string;
+        repository?: { full_name?: string };
+        machine?: { display_name?: string; name?: string };
+      }>;
+    };
+    const list: ChatGitHubCodespaceSummary[] = (data.codespaces || []).map((cs) => ({
+      name: cs.name,
+      displayName: cs.display_name ?? null,
+      repo: cs.repository?.full_name || '',
+      state: cs.state || 'Unknown',
+      machine: cs.machine?.display_name || cs.machine?.name || null,
+      webUrl: cs.web_url || `https://${cs.name}.github.dev`,
+      port3000Url: `https://${cs.name}-3000.app.github.dev`,
+    }));
+    chatGitHubCodespacesCache.set(cacheKey, { codespaces: list, expiresAt: Date.now() + 45_000 });
+    return list;
+  } catch {
+    return [];
+  }
+}
+
 function getChatToolDeclarations(): FunctionDeclaration[] {
   return [
+    {
+      name: 'github_list_codespaces',
+      description:
+        'List live GitHub Codespaces for the connected user, including name, repository, state (Available/Shutdown/Provisioning), machine specs (e.g. 2 cores, 8 GB RAM, 32 GB storage), editor webUrl, and forwarded port 3000 app URL.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          repo: {
+            type: Type.STRING,
+            description: 'Optional repository filter as "owner/repo".',
+          },
+        },
+      },
+    },
     {
       name: 'github_list_repos',
       description:
@@ -7984,6 +8075,53 @@ async function executeChatToolCall(
             url: r.html_url || `https://github.com/${r.full_name}`,
           })),
         };
+      }
+
+      case 'github_list_codespaces': {
+        if (!ctx.ghToken) {
+          return {
+            error: 'GitHub is not connected right now. Ask the user to connect GitHub or configure GITHUB_TOKEN in Secrets.',
+          };
+        }
+        const repoFilter = strArg('repo').toLowerCase();
+        const ghRes = await fetch('https://api.github.com/user/codespaces', {
+          headers: {
+            ...ghHeaders(),
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+        });
+        if (!ghRes.ok) {
+          const errText = await ghRes.text();
+          return { error: `GitHub Codespaces API error (${ghRes.status}): ${errText.slice(0, 300)}` };
+        }
+        const data = (await ghRes.json()) as {
+          codespaces?: Array<{
+            name: string;
+            display_name?: string | null;
+            state?: string;
+            web_url?: string;
+            location?: string;
+            idle_timeout_minutes?: number;
+            devcontainer_path?: string | null;
+            repository?: { full_name?: string };
+            machine?: { display_name?: string; name?: string; cpus?: number; memory_in_bytes?: number; storage_in_bytes?: number };
+          }>;
+        };
+        const items = (data.codespaces || [])
+          .filter((cs) => !repoFilter || (cs.repository?.full_name || '').toLowerCase() === repoFilter)
+          .map((cs) => ({
+            name: cs.name,
+            displayName: cs.display_name || cs.name,
+            repo: cs.repository?.full_name || '',
+            state: cs.state || 'Unknown',
+            location: cs.location || null,
+            machine: cs.machine?.display_name || cs.machine?.name || null,
+            idleTimeoutMinutes: cs.idle_timeout_minutes ?? null,
+            devcontainerPath: cs.devcontainer_path ?? null,
+            editorUrl: cs.web_url || `https://${cs.name}.github.dev`,
+            appPort3000Url: `https://${cs.name}-3000.app.github.dev`,
+          }));
+        return { ok: true, count: items.length, codespaces: items };
       }
 
       case 'github_list_files': {
