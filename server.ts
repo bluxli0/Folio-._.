@@ -841,6 +841,17 @@ function getMingwGxxBinary(): string | null {
   return null;
 }
 
+function detectRuntimeHost(): string {
+  if (process.env.CODESPACES === 'true') {
+    const csName = (process.env.CODESPACE_NAME || '').trim();
+    return csName ? `GitHub Codespaces (${csName})` : 'GitHub Codespaces';
+  }
+  if (process.env.K_SERVICE) {
+    return `Google Cloud Run (${process.env.K_SERVICE})`;
+  }
+  return 'Linux Container';
+}
+
 function getMemInfoStats(): {
   totalRamMb: number;
   freeRamMb: number;
@@ -848,7 +859,7 @@ function getMemInfoStats(): {
   swapTotalMb: number;
   swapFreeMb: number;
 } {
-  const totalRamMb = Math.round(os.totalmem() / 1024 / 1024);
+  let totalRamMb = Math.round(os.totalmem() / 1024 / 1024);
   let freeRamMb = Math.round(os.freemem() / 1024 / 1024);
   let swapTotalMb = 0;
   let swapFreeMb = 0;
@@ -859,10 +870,12 @@ function getMemInfoStats(): {
         const m = raw.match(new RegExp(`^${key}:\\s+(\\d+)\\s+kB`, 'm'));
         return m ? Number(m[1]) : null;
       };
+      const totKb = parseKb('MemTotal');
       const availKb = parseKb('MemAvailable');
       const freeKb = parseKb('MemFree');
       const sTotKb = parseKb('SwapTotal');
       const sFreeKb = parseKb('SwapFree');
+      if (totKb !== null) totalRamMb = Math.round(totKb / 1024);
       if (availKb !== null) freeRamMb = Math.round(availKb / 1024);
       else if (freeKb !== null) freeRamMb = Math.round(freeKb / 1024);
       if (sTotKb !== null) swapTotalMb = Math.round(sTotKb / 1024);
@@ -871,6 +884,50 @@ function getMemInfoStats(): {
   } catch {
     // Fallback to os.freemem
   }
+
+  // Respect Linux cgroup v2/v1 memory limits when tighter than host /proc/meminfo
+  try {
+    const cgroupV2Max = '/sys/fs/cgroup/memory.max';
+    const cgroupV2Cur = '/sys/fs/cgroup/memory.current';
+    const cgroupV1Max = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
+    const cgroupV1Cur = '/sys/fs/cgroup/memory/memory.usage_in_bytes';
+    let limitBytes: number | null = null;
+    let currentBytes: number | null = null;
+
+    if (fs.existsSync(cgroupV2Max)) {
+      const rawMax = fs.readFileSync(cgroupV2Max, 'utf8').trim();
+      if (rawMax !== 'max' && /^\d+$/.test(rawMax)) {
+        limitBytes = Number(rawMax);
+      }
+      if (fs.existsSync(cgroupV2Cur)) {
+        const rawCur = fs.readFileSync(cgroupV2Cur, 'utf8').trim();
+        if (/^\d+$/.test(rawCur)) currentBytes = Number(rawCur);
+      }
+    } else if (fs.existsSync(cgroupV1Max)) {
+      const rawMax = fs.readFileSync(cgroupV1Max, 'utf8').trim();
+      if (/^\d+$/.test(rawMax)) limitBytes = Number(rawMax);
+      if (fs.existsSync(cgroupV1Cur)) {
+        const rawCur = fs.readFileSync(cgroupV1Cur, 'utf8').trim();
+        if (/^\d+$/.test(rawCur)) currentBytes = Number(rawCur);
+      }
+    }
+
+    if (limitBytes && Number.isFinite(limitBytes) && limitBytes > 64 * 1024 * 1024 && limitBytes < 1e15) {
+      const cgroupTotalMb = Math.round(limitBytes / 1024 / 1024);
+      if (cgroupTotalMb > 0 && cgroupTotalMb < totalRamMb) {
+        totalRamMb = cgroupTotalMb;
+        if (currentBytes !== null && Number.isFinite(currentBytes)) {
+          const cgroupFreeMb = Math.max(0, cgroupTotalMb - Math.round(currentBytes / 1024 / 1024));
+          freeRamMb = Math.min(freeRamMb, cgroupFreeMb);
+        } else {
+          freeRamMb = Math.min(freeRamMb, totalRamMb);
+        }
+      }
+    }
+  } catch {
+    // Ignore cgroup read unavailability
+  }
+
   return {
     totalRamMb,
     freeRamMb,
@@ -1062,6 +1119,8 @@ function getSystemHealthSnapshot() {
 
   return {
     version: FOLIO_CURRENT_VERSION,
+    host: detectRuntimeHost(),
+    cpuCores: os.cpus().length,
     ram: {
       ...mem,
       rssMb,
@@ -1557,7 +1616,7 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
   const latestUserText =
     [...messages].reverse().find((m) => m.role === 'user')?.text?.trim() || '';
   const needsEnvDetails =
-    /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|godot|cmake|kotlin|ffmpeg|github|repo|workspace|toolchain|environment|database|memory|token)\b/i.test(
+    /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|godot|cmake|kotlin|ffmpeg|github|repo|workspace|toolchain|environment|database|memory|token|container|codespace|codespaces|disk|storage|specs|cpu|cores|swap|limit|host|hardware|oom)\b/i.test(
       latestUserText
     );
 
@@ -1575,12 +1634,26 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
   const godotBin = needsEnvDetails ? getGodotBinary() : null;
   const cmakeBin = needsEnvDetails ? getCmakeBinary() : null;
   const kotlincBin = needsEnvDetails ? getKotlinBinary() : null;
+  const runtimeHost = detectRuntimeHost();
+  const memNow = getMemInfoStats();
+  const cpuCount = os.cpus().length;
+  let diskSummary = '';
+  if (needsEnvDetails) {
+    try {
+      const st = fs.statfsSync(__dirname);
+      const totalGb = ((Number(st.blocks) * Number(st.bsize)) / 1024 ** 3).toFixed(1);
+      const freeGb = ((Number(st.bavail) * Number(st.bsize)) / 1024 ** 3).toFixed(1);
+      diskSummary = `, Disk ${freeGb}/${totalGb} GB free`;
+    } catch {
+      // Ignore statfs unavailability
+    }
+  }
 
   const LIVE_ENV_CONTEXT = needsEnvDetails
-    ? `ENV (${FOLIO_CURRENT_VERSION}): RAM ${getAvailableRamMb()}/${getMemInfoStats().totalRamMb} MB | GitHub ${
+    ? `ENV (${FOLIO_CURRENT_VERSION} on ${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB free (Swap ${memNow.swapTotalMb} MB, ${cpuCount} CPU${diskSummary}) | GitHub ${
         ghUserSummary ? `@${ghUserSummary.login}` : 'public'
       } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files`
-    : `WS "${activeWsId}": ${activeWsScan.files.length} file(s)`;
+    : `ENV (${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB | WS "${activeWsId}": ${activeWsScan.files.length} file(s)`;
 
   const creativeIntents = detectCreativeIntents(messages);
   const anyCreativeIntent =
@@ -1648,7 +1721,7 @@ Write your substantive response strictly as clean, executable, well-commented co
     conditionalGuides.push(CREATIVE_ENGINE_PIPELINE_GUIDE);
   }
   if (
-    /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|stopmotion|pixelart|evo|threejs|liquidmotion|liquiddrop|pixelmotion|motiondrop|neo\s*4|docs?|documentation|kb|shard)\b/i.test(
+    /\b(folio|sdk|cli|changelog|version|backup|ram|watchdog|blender|godot|cmake|kotlin|codespace|codespaces|container|stopmotion|pixelart|evo|threejs|liquidmotion|liquiddrop|pixelmotion|motiondrop|neo\s*4|docs?|documentation|kb|shard)\b/i.test(
       latestUserText
     )
   ) {
@@ -7085,6 +7158,56 @@ app.post('/api/github/codespaces/recreate', async (req: Request, res: Response) 
   }
 });
 
+app.post('/api/github/sync-app', async (req: Request, res: Response) => {
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    const expectedHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+    try {
+      const originHost = new URL(originHeader).host;
+      if (expectedHost && originHost !== expectedHost.split(',')[0].trim()) {
+        res.status(403).json({ ok: false, error: 'Cross-origin sync request rejected.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+      return;
+    }
+  }
+
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: 'Not connected to GitHub.' });
+    return;
+  }
+
+  const { repo: rawRepo, branch: reqBranch, commitMessage } = req.body as {
+    repo?: string;
+    branch?: string;
+    commitMessage?: string;
+  };
+  if (!rawRepo || !rawRepo.trim()) {
+    res.status(400).json({ ok: false, error: 'Target GitHub repository ("owner/repo") is required.' });
+    return;
+  }
+
+  try {
+    const parsed = parseGitHubRepoSpec(rawRepo, reqBranch);
+    const synced = await pushAppRootToGitHubRepo(
+      token,
+      parsed.owner,
+      parsed.repo,
+      parsed.branch,
+      commitMessage || 'Sync Folio Studio updates'
+    );
+    res.json({ ok: true, ...synced });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to sync app repository.',
+    });
+  }
+});
+
 // ===========================================================================
 // Live Chat Tooling Helpers (GitHub + Workspace Awareness & Direct Execution)
 // ===========================================================================
@@ -10202,21 +10325,32 @@ async function ensureFolioDocsIndexedOnBoot(force = false): Promise<void> {
   try {
     fs.mkdirSync(FOLIO_NEO4_DIR, { recursive: true });
     const docsDbPath = path.join(FOLIO_NEO4_DIR, 'folio_docs.db');
-    if (!force && fs.existsSync(docsDbPath) && fs.statSync(docsDbPath).size > 4096) return;
-    const trainerScript = path.join(__dirname, 'python', 'neo4_trainer.py');
-    if (!fs.existsSync(trainerScript)) return;
-    const payload = JSON.stringify({
+    const docsHashPath = path.join(FOLIO_NEO4_DIR, '.docs-hash');
+    const payloadObj = {
       sections: FOLIO_DOCS_SECTIONS,
       changelogs: FOLIO_CHANGELOGS,
       datasets: ENGINE_DATASETS,
       version: FOLIO_CURRENT_VERSION,
-    });
+    };
+    const payload = JSON.stringify(payloadObj);
+    const currentHash = crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+    const prevHash = fs.existsSync(docsHashPath) ? fs.readFileSync(docsHashPath, 'utf8').trim() : '';
+    if (!force && prevHash === currentHash && fs.existsSync(docsDbPath) && fs.statSync(docsDbPath).size > 4096) {
+      return;
+    }
+    const trainerScript = path.join(__dirname, 'python', 'neo4_trainer.py');
+    if (!fs.existsSync(trainerScript)) return;
     const child = spawn('python3', [trainerScript, '--ingest-folio-docs'], {
       cwd: __dirname,
       stdio: ['pipe', 'ignore', 'ignore'],
     });
     child.stdin.write(payload);
     child.stdin.end();
+    child.on('close', (code) => {
+      if (code === 0) {
+        fs.promises.writeFile(docsHashPath, currentHash, 'utf8').catch(() => {});
+      }
+    });
   } catch {
     // Non-fatal boot docs index
   }

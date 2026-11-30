@@ -348,7 +348,7 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
-                Authoritative engine schemas, official SDKs, disk-sharded KB, 4 GB RAM watchdog & snapshot backups.
+                Authoritative engine schemas, official SDKs, disk-sharded KB, adaptive RAM watchdog & snapshot backups.
               </p>
             </div>
           </div>
@@ -744,7 +744,7 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                  Live 4 GB RAM watchdog, disk-backed Knowledge DB telemetry, and clean `.tar.gz` snapshots.
+                  Live adaptive RAM watchdog, disk-backed Knowledge DB telemetry, and clean `.tar.gz` snapshots.
                 </div>
                 <button
                   type="button"

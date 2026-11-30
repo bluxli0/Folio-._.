@@ -20,7 +20,7 @@ export const FOLIO_DOCS_SECTIONS: FolioDocSection[] = [
     title: 'Folio Architecture & Grounding System',
     category: 'Overview',
     summary:
-      'How Folio combines cloud Gemini models, local Neo 4 disk-sharded knowledge, strict creative schemas, and 4 GB RAM safeguards.',
+      'How Folio combines cloud Gemini models, local Neo 4 disk-sharded knowledge, strict creative schemas, and adaptive RAM safeguards.',
     keywords: ['architecture', 'overview', 'folio', 'zero', 'core', 'grounding', 'accuracy'],
     content: `Folio (${FOLIO_CURRENT_VERSION}) is a multi-model creative engineering studio and AI orchestration runtime designed to minimize model mistakes and schema hallucinations.
 
@@ -28,7 +28,7 @@ Key Principles for Model Accuracy:
 1. Grounded Tooling (\`folio_docs_lookup\` + \`validate_creative_code\`): Cloud models can query exact Folio specs and validate \`stopmotion/v3\`, \`pixelart/v3\`, \`evo/v1\`, \`threejs/v1\`, and \`liquidmotion/v1\` payloads before returning them.
 2. Targeted Prompt Context: Only relevant engine guides and doc snippets are injected per prompt, keeping context tight and preventing instruction drift.
 3. Disk-Backed Sharded RAG: Large knowledge bases (WordNet, Wikipedia/Wiktionary dumps, Folio Docs, Changelogs) live in SQLite FTS5 + BM25 disk shards (\`cache_size=-16384\`, ~16 MB RAM), leaving RAM free for reasoning.
-4. Resilient Fallback & RAM Guard: If a cloud model hits 503/429, Auto Fallback routes through Flash Lite / Gemini 2.5 GA models and falls back to local Neo 4 if all cloud endpoints are busy. A 4 GB RAM watchdog guards heavy subprocesses.`,
+4. Resilient Fallback & Adaptive RAM Guard: If a cloud model hits 503/429, Auto Fallback routes through Flash Lite / Gemini 2.5 GA models and falls back to local Neo 4 if all cloud endpoints are busy. An adaptive RAM watchdog checks live host/cgroup RAM (\`/api/system/health\`) before heavy subprocesses.`,
   },
   {
     id: 'models',
@@ -194,7 +194,7 @@ Math Audio Synth (\`audio\` block):
     content: `Run via \`npm run folio -- <command>\` or \`npx tsx scripts/folio-cli.ts <command>\`.
 
 Commands:
-- \`folio status\` / \`folio doctor\`: Checks 4 GB RAM availability, disk free space, Node/Python/FFmpeg/Blender/Godot/CMake/Kotlin availability, Neo 4 DB stats, and active backup snapshots.
+- \`folio status\` / \`folio doctor\`: Checks live host/cgroup RAM availability, disk free space, Node/Python/FFmpeg/Blender/Godot/CMake/Kotlin availability, Neo 4 DB stats, and active backup snapshots.
 - \`folio setup-llm\`: Safely installs \`llama.cpp\` (\`llama-completion\`) + \`Qwen2.5-0.5B-Instruct Q4_K_M\` sequentially with RAM guards (skips cleanly if already installed).
 - \`folio docs [query]\`: Lists or searches Folio documentation sections.
 - \`folio changelog [version]\`: Prints the complete Folio changelog (\`v3.5\` through \`${FOLIO_CURRENT_VERSION}\`).
@@ -285,15 +285,15 @@ scene = (
   },
   {
     id: 'toolchains-ram-backups',
-    title: 'RAM Watchdog, Google Cloud Transfer, Migration & Swap Guide',
+    title: 'Adaptive RAM Watchdog, Codespaces, Cloud Run & Swap Guide',
     category: 'Operations',
     summary:
-      'Why ephemeral container resets happen, why disk swap is 0 MB inside sandboxed containers, and exact step-by-step instructions to transfer Folio to Google Cloud (8–32 GiB RAM) or a Linux VPS with real NVMe swap.',
-    keywords: ['ram', 'memory', 'oom', 'swap', 'docker', 'google cloud', 'cloud run', 'gce', 'compute engine', 'vps', 'migrate', 'transfer', 'backup', 'snapshot', 'blender', 'godot', 'cmake', 'kotlin', 'llm', 'remote', 'qwen'],
-    content: `Why Container Restarts & 0 MB Swap Happen Here:
-- Preview sandboxes enforce a strict **4,096 MB (4 GB) RAM cgroup cap** with **0 MB swap**, and unprivileged Linux containers block \`swapon\` at the kernel hypervisor level (meaning storage cannot be turned into OS swap RAM from inside the container).
-- When memory spikes past 4 GB, the Linux OOM killer reboots the container overlay and wipes untracked files in \`.folio-data/\`.
-- Built-in Anti-Wipe Recovery: \`server.ts\` auto-reindexes \`folio_docs.db\` on boot, enforces RAM guards, and restores via \`POST /api/system/restore-llm\` or \`npm run folio -- setup-llm\`.
+      'How Folio detects live host/cgroup RAM (4 GB preview sandboxes vs 8–16 GB GitHub Codespaces vs 8–32 GiB Cloud Run) and protects heavy subprocesses.',
+    keywords: ['ram', 'memory', 'oom', 'swap', 'docker', 'codespace', 'codespaces', 'google cloud', 'cloud run', 'gce', 'compute engine', 'vps', 'migrate', 'transfer', 'backup', 'snapshot', 'blender', 'godot', 'cmake', 'kotlin', 'llm', 'remote', 'qwen'],
+    content: `Live Runtime Detection (Preview Sandbox vs Codespaces vs Cloud Run):
+- Folio reads \`/proc/meminfo\` and Linux cgroup limits dynamically (\`/api/system/health\`), so **it is NOT hardcoded to 4 GB** — on GitHub Codespaces (\`basicLinux32gb\`: 8 GB RAM / 32 GB disk, or \`standardLinux32gb\`: 16 GB RAM) or Cloud Run (8–32 GiB), Folio unlocks the full live memory pool.
+- Only ephemeral preview sandboxes enforce a 4,096 MB (4 GB) RAM cgroup cap with 0 MB swap and reset \`.folio-data/\` on OOM; persistent hosts (Codespaces, Cloud Run + GCS volume, or Linux VMs) keep \`.folio-data/\` and native toolchains intact.
+- Adaptive RAM Watchdog thresholds require >= 450 MB free RAM for CMake/Godot and >= 650 MB free RAM for Blender Cycles, while \`server.ts\` auto-reindexes \`folio_docs.db\` whenever docs change.
 
 How to Transfer Folio to Google Cloud (Step-by-Step):
 1. **Export Code from AI Studio**: Download/clone the Folio project folder (or push it to GitHub) — the repo already includes a production \`Dockerfile\`, \`.dockerignore\`, and \`"start": "tsx server.ts"\`.
