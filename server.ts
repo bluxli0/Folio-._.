@@ -49,6 +49,44 @@ const __dirname = path.dirname(__filename);
 const FOLIO_BIN_DIR = path.resolve(__dirname, '.folio-data', 'bin');
 const FOLIO_BACKUPS_DIR = path.resolve(__dirname, '.folio-data', 'backups');
 const FOLIO_NEO4_DIR = path.resolve(__dirname, '.folio-data', 'neo4');
+const FOLIO_BRIDGE_SECRET_FILE = path.resolve(__dirname, '.folio-data', '.bridge-token');
+const FOLIO_BRIDGE_PORT = Number(process.env.FOLIO_BRIDGE_PORT) || 3001;
+
+let inMemoryBridgeToken: string | null = null;
+
+function getOrCreateBridgeToken(createIfMissing = true): string | null {
+  const envTok = (process.env.FOLIO_BRIDGE_TOKEN || '').trim();
+  if (envTok) return envTok;
+  if (inMemoryBridgeToken) return inMemoryBridgeToken;
+  try {
+    if (fs.existsSync(FOLIO_BRIDGE_SECRET_FILE)) {
+      const saved = fs.readFileSync(FOLIO_BRIDGE_SECRET_FILE, 'utf8').trim();
+      if (saved.length >= 32) {
+        inMemoryBridgeToken = saved;
+        return saved;
+      }
+    }
+    if (!createIfMissing) return null;
+    fs.mkdirSync(path.dirname(FOLIO_BRIDGE_SECRET_FILE), { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(FOLIO_BRIDGE_SECRET_FILE, generated, { mode: 0o600, encoding: 'utf8' });
+    inMemoryBridgeToken = generated;
+    return generated;
+  } catch {
+    return null;
+  }
+}
+
+function timingSafeBearerMatch(authHeader: string | undefined, expectedToken: string | null): boolean {
+  if (!authHeader || !expectedToken) return false;
+  const prefix = 'Bearer ';
+  if (!authHeader.startsWith(prefix)) return false;
+  const provided = authHeader.slice(prefix.length).trim();
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expectedToken, 'utf8');
+  if (a.length !== b.length || a.length === 0) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -1661,11 +1699,18 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
           .join('; ')}`
       : '';
 
+  const primaryCodespace =
+    ghCodespaces.find((c) => c.repo.toLowerCase().includes('folio')) || ghCodespaces[0] || null;
+  const primaryComputeHint =
+    process.env.CODESPACES !== 'true' && primaryCodespace
+      ? ` | PRIMARY COMPUTE WORKSPACE: GitHub Codespace ${primaryCodespace.name} (${primaryCodespace.state}, 8 GB RAM, 32 GB disk, Blender 3.6 + Godot 4.3 + CMake + Kotlin + FFmpeg) — blender_cli, godot_cli, cmake_build, and kotlin_compile automatically wake & execute inside this Codespace and sync outputs back; NEVER claim Blender/Godot isn't installed!`
+      : '';
+
   const LIVE_ENV_CONTEXT = needsEnvDetails
     ? `ENV (${FOLIO_CURRENT_VERSION} on ${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB free (Swap ${memNow.swapTotalMb} MB, ${cpuCount} CPU${diskSummary}) | GitHub ${
         ghUserSummary ? `@${ghUserSummary.login}` : 'public'
-      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files${codespacesSummary}`
-    : `ENV (${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB | WS "${activeWsId}": ${activeWsScan.files.length} file(s)`;
+      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files${codespacesSummary}${primaryComputeHint}`
+    : `ENV (${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB | WS "${activeWsId}": ${activeWsScan.files.length} file(s)${primaryComputeHint}`;
 
   const creativeIntents = detectCreativeIntents(messages);
   const anyCreativeIntent =
@@ -6789,6 +6834,39 @@ async function encryptGitHubCodespaceSecret(base64PublicKey: string, secretValue
   return sodium.to_base64(encBytes, sodium.base64_variants.ORIGINAL);
 }
 
+async function syncEncryptedRepoCodespaceSecret(
+  token: string,
+  owner: string,
+  repo: string,
+  secretName: string,
+  secretValue: string
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'Folio-Studio',
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  const keyRes = await fetch(`${repoBase}/codespaces/secrets/public-key`, { headers });
+  if (!keyRes.ok) {
+    return { ok: false, status: keyRes.status, error: await keyRes.text() };
+  }
+  const pubKey = (await keyRes.json()) as { key_id: string; key: string };
+  const encryptedValue = await encryptGitHubCodespaceSecret(pubKey.key, secretValue);
+  const putRes = await fetch(`${repoBase}/codespaces/secrets/${encodeURIComponent(secretName)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ encrypted_value: encryptedValue, key_id: pubKey.key_id }),
+  });
+  return {
+    ok: putRes.ok,
+    status: putRes.status,
+    ...(!putRes.ok ? { error: await putRes.text() } : {}),
+  };
+}
+
 app.post('/api/github/codespaces/sync-secrets', async (req: Request, res: Response) => {
   const originHeader = req.headers.origin;
   if (originHeader) {
@@ -7087,6 +7165,19 @@ app.post('/api/github/codespaces/recreate', async (req: Request, res: Response) 
       'X-GitHub-Api-Version': '2022-11-28',
     };
 
+    const bridgeToken = getOrCreateBridgeToken(true);
+    let bridgeSecretSynced = false;
+    if (bridgeToken) {
+      const bSync = await syncEncryptedRepoCodespaceSecret(
+        token,
+        parsed.owner,
+        parsed.repo,
+        'FOLIO_BRIDGE_TOKEN',
+        bridgeToken
+      ).catch(() => ({ ok: false }));
+      bridgeSecretSynced = Boolean(bSync.ok);
+    }
+
     const synced = await pushAppRootToGitHubRepo(
       token,
       parsed.owner,
@@ -7328,6 +7419,205 @@ async function resolveChatGitHubCodespaces(
     return list;
   } catch {
     return [];
+  }
+}
+
+const CODESPACE_BRIDGE_ALLOWED_TOOLS = new Set([
+  'blender_cli',
+  'godot_cli',
+  'cmake_build',
+  'kotlin_compile',
+  'workspace_list',
+  'workspace_read_file',
+]);
+
+async function dispatchToolToCodespace(
+  toolName: string,
+  args: Record<string, unknown>,
+  ctx: { ghToken: string | null; activeWorkspaceId: string }
+): Promise<Record<string, unknown> | null> {
+  if (process.env.CODESPACES === 'true') return null;
+  if (!ctx.ghToken || !CODESPACE_BRIDGE_ALLOWED_TOOLS.has(toolName)) return null;
+
+  const bridgeToken = getOrCreateBridgeToken(false);
+  if (!bridgeToken) return null;
+
+  try {
+    const ghHeaders = {
+      Authorization: `Bearer ${ctx.ghToken}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'Folio-Studio',
+      'X-GitHub-Api-Version': '2022-11-28',
+    };
+    const listRes = await fetch('https://api.github.com/user/codespaces', {
+      signal: AbortSignal.timeout(5000),
+      headers: ghHeaders,
+    });
+    if (!listRes.ok) return null;
+    const listJson = (await listRes.json()) as {
+      codespaces?: Array<{
+        name: string;
+        state?: string;
+        web_url?: string;
+        repository?: { full_name?: string };
+      }>;
+    };
+    const candidates = listJson.codespaces || [];
+    const target =
+      candidates.find((c) => (c.repository?.full_name || '').toLowerCase().includes('folio')) ||
+      candidates[0];
+    if (!target || !/^[a-zA-Z0-9-]{3,80}$/.test(target.name)) return null;
+
+    let state = target.state || 'Unknown';
+    if (state === 'Shutdown') {
+      await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`, {
+        method: 'POST',
+        headers: ghHeaders,
+      }).catch(() => {});
+    }
+
+    const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
+    const deadline = Date.now() + 55_000;
+    let bridgeReady = false;
+    while (Date.now() < deadline) {
+      try {
+        const hRes = await fetch(`${bridgeBaseUrl}/health`, {
+          signal: AbortSignal.timeout(4000),
+          headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
+        });
+        if (hRes.ok) {
+          const hJson = (await hRes.json()) as { ok?: boolean; bridge?: boolean };
+          if (hJson.ok && hJson.bridge) {
+            bridgeReady = true;
+            break;
+          }
+        }
+      } catch {
+        // Tunnel warming up
+      }
+      if (state !== 'Available') {
+        const csPoll = await fetch(
+          `https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}`,
+          { signal: AbortSignal.timeout(3000), headers: ghHeaders }
+        ).catch(() => null);
+        if (csPoll && csPoll.ok) {
+          const csData = (await csPoll.json()) as { state?: string };
+          state = csData.state || state;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+
+    if (!bridgeReady) {
+      return {
+        ok: false,
+        codespaceName: target.name,
+        codespaceState: state,
+        codespaceUrl: `https://${target.name}-3000.app.github.dev`,
+        error: `Codespace "${target.name}" (${state}) bridge on port ${FOLIO_BRIDGE_PORT} did not respond in time. Ensure the Codespace is updated & running, or open ${target.web_url || `https://${target.name}.github.dev`}.`,
+      };
+    }
+
+    const wsId = sanitizeWorkspaceId(
+      typeof args.workspaceId === 'string' ? args.workspaceId : ctx.activeWorkspaceId
+    );
+    const workspaceDir = getWorkspaceDir(wsId);
+    const scanned = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+    const inputFiles: Array<{ path: string; base64: string }> = [];
+    let totalInBytes = 0;
+    for (const f of scanned.files.slice(0, 35)) {
+      if (f.size > 2 * 1024 * 1024 || totalInBytes + f.size > 12 * 1024 * 1024) continue;
+      try {
+        const fullPath = resolveWorkspaceFilePath(workspaceDir, f.path);
+        const bytes = await fs.promises.readFile(fullPath);
+        totalInBytes += bytes.length;
+        inputFiles.push({ path: f.path, base64: bytes.toString('base64') });
+      } catch {
+        // Ignore unreadable file
+      }
+    }
+
+    const execRes = await fetch(`${bridgeBaseUrl}/exec`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(120_000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+        'X-Tunnel-Skip-AntiPhishing-Page': '1',
+      },
+      body: JSON.stringify({
+        toolName,
+        args,
+        workspaceId: wsId,
+        inputFiles,
+      }),
+    });
+
+    if (!execRes.ok) {
+      const errTxt = await execRes.text().catch(() => '');
+      return {
+        ok: false,
+        codespaceName: target.name,
+        error: `Codespace bridge returned HTTP ${execRes.status}: ${errTxt.slice(0, 300)}`,
+      };
+    }
+
+    const remoteData = (await execRes.json()) as {
+      ok?: boolean;
+      host?: string;
+      freeRamMb?: number;
+      result?: Record<string, unknown>;
+      outputFiles?: Array<{ path: string; base64: string; size?: number }>;
+    };
+
+    const syncedArtifacts: Array<{ path: string; size: number; dbFileId?: string }> = [];
+    for (const outFile of remoteData.outputFiles || []) {
+      if (!outFile?.path || !outFile?.base64) continue;
+      try {
+        const dest = resolveWorkspaceFilePath(workspaceDir, outFile.path);
+        const bytes = Buffer.from(outFile.base64, 'base64');
+        if (bytes.length > 15 * 1024 * 1024) continue;
+        await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+        await fs.promises.writeFile(dest, bytes);
+        const ext = path.extname(outFile.path).toLowerCase();
+        const isText = ext === '.obj' || ext === '.mtl' || ext === '.py' || ext === '.gd' || ext === '.txt' || ext === '.json' || ext === '.cfg' || ext === '.tscn';
+        const mime =
+          ext === '.png'
+            ? 'image/png'
+            : ext === '.glb'
+            ? 'model/gltf-binary'
+            : isText
+            ? 'text/plain'
+            : 'application/octet-stream';
+        const stored = storeFileInDb({
+          name: path.basename(outFile.path),
+          mimeType: mime,
+          sizeBytes: bytes.length,
+          isText,
+          ...(isText ? { textContent: bytes.toString('utf8') } : { buffer: bytes }),
+          workspaceId: wsId,
+          workspacePath: outFile.path,
+        });
+        syncedArtifacts.push({ path: outFile.path, size: bytes.length, dbFileId: stored.id });
+      } catch {
+        // Ignore invalid output path
+      }
+    }
+
+    return {
+      ...(remoteData.result || {}),
+      executedIn: 'github_codespace',
+      codespaceName: target.name,
+      codespaceHost: remoteData.host || `GitHub Codespaces (${target.name})`,
+      codespaceFreeRamMb: remoteData.freeRamMb,
+      codespaceAppUrl: `https://${target.name}-3000.app.github.dev`,
+      syncedArtifacts,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Codespace remote execution failed.',
+    };
   }
 }
 
@@ -7626,7 +7916,7 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
     {
       name: 'blender_cli',
       description:
-        'Run headless Blender 3.4.1 CLI inside the active workspace with a Python bpy script (blender -b -noaudio --python <script>) to generate .glb, .obj, or rendered .png assets.',
+        'Run headless Blender 3.6 LTS CLI with a Python bpy script (blender -b -noaudio --python <script>) to generate .glb, .obj, or rendered .png assets. Automatically routes to your 8 GB GitHub Codespace as the primary compute workspace whenever running in a sandbox without local Blender.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -7703,7 +7993,7 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
     {
       name: 'godot_cli',
       description:
-        'Execute Godot 4.3 CLI in headless mode: check engine version, inspect project, create project, generate export presets (Linux, Windows, macOS, Web, Android, iOS), or run headless test scripts.',
+        'Execute Godot 4.3 CLI in headless mode (automatically routes to your 8 GB GitHub Codespace as primary compute workspace when running in AI Studio): check version, create project, generate export presets, or run headless scripts.',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -7730,7 +8020,7 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
     {
       name: 'cmake_build',
       description:
-        'Configure and build native C/C++ or Windows/MSVC cross-compiled binaries using CMake, Ninja, Clang, and MinGW-w64.',
+        'Configure and build native C/C++ or Windows/MSVC cross-compiled binaries using CMake, Ninja, Clang, and MinGW-w64 (automatically routes to your 8 GB GitHub Codespace when absent locally).',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -7760,7 +8050,7 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
     {
       name: 'kotlin_compile',
       description:
-        'Compile Kotlin source code to runnable JAR bytecode using kotlinc compiler (Kotlin 2.0.21 on JRE 21).',
+        'Compile Kotlin source code to runnable JAR bytecode using kotlinc 2.0.21 on JRE 21 (automatically routes to your 8 GB GitHub Codespace when absent locally).',
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -8000,7 +8290,7 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
 async function executeChatToolCall(
   name: string,
   args: Record<string, unknown>,
-  ctx: { ghToken: string | null; activeWorkspaceId: string; threadId?: string }
+  ctx: { ghToken: string | null; activeWorkspaceId: string; threadId?: string; isBridgeExec?: boolean }
 ): Promise<Record<string, unknown>> {
   const strArg = (key: string): string =>
     typeof args[key] === 'string' ? (args[key] as string).trim() : '';
@@ -8795,6 +9085,20 @@ async function executeChatToolCall(
         const freeRamMb = getAvailableRamMb();
         const pythonCode = typeof args.pythonCode === 'string' ? args.pythonCode : '';
         if (!pythonCode.trim()) return { error: 'pythonCode is required.' };
+
+        if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true' && (!blenderBin || freeRamMb < 650) && ctx.ghToken) {
+          const remoteRes = await dispatchToolToCodespace('blender_cli', args, ctx);
+          if (remoteRes && remoteRes.ok === true) {
+            return remoteRes;
+          }
+          if (remoteRes && remoteRes.error) {
+            return {
+              ...remoteRes,
+              note: 'Codespace remote execution attempted; open the Codespace URL directly if port 3001 bridge needs rebuilding.',
+            };
+          }
+        }
+
         const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
         const workspaceDir = getWorkspaceDir(wsId);
         const relScript = strArg('scriptPath') || 'blender_script.py';
@@ -9219,7 +9523,13 @@ print("Generated fallback_scene.obj and fallback_scene.mtl")
 
       case 'godot_cli': {
         const godotBin = getGodotBinary();
-        if (!godotBin) return { error: 'Godot CLI is not installed in the toolchain.' };
+        if (!godotBin) {
+          if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true' && ctx.ghToken) {
+            const remoteRes = await dispatchToolToCodespace('godot_cli', args, ctx);
+            if (remoteRes) return remoteRes;
+          }
+          return { error: 'Godot CLI is not installed in the local container and no Codespace bridge responded.' };
+        }
         const action = (strArg('action') || 'version').toLowerCase();
         const freeRamMb = getAvailableRamMb();
         if (action !== 'version' && freeRamMb < 450) {
@@ -9335,7 +9645,13 @@ print("Generated fallback_scene.obj and fallback_scene.mtl")
       case 'cmake_build': {
         const cmakeBin = getCmakeBinary();
         const ninjaBin = getNinjaBinary();
-        if (!cmakeBin) return { error: 'CMake binary not found.' };
+        if (!cmakeBin) {
+          if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true' && ctx.ghToken) {
+            const remoteRes = await dispatchToolToCodespace('cmake_build', args, ctx);
+            if (remoteRes) return remoteRes;
+          }
+          return { error: 'CMake binary not found locally and no Codespace bridge responded.' };
+        }
         const freeRamMb = getAvailableRamMb();
         if (freeRamMb < 450) {
           return {
@@ -9408,7 +9724,13 @@ print("Generated fallback_scene.obj and fallback_scene.mtl")
 
       case 'kotlin_compile': {
         const kotlincBin = getKotlinBinary();
-        if (!kotlincBin) return { error: 'Kotlin compiler (kotlinc) not found.' };
+        if (!kotlincBin) {
+          if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true' && ctx.ghToken) {
+            const remoteRes = await dispatchToolToCodespace('kotlin_compile', args, ctx);
+            if (remoteRes) return remoteRes;
+          }
+          return { error: 'Kotlin compiler (kotlinc) not found locally and no Codespace bridge responded.' };
+        }
         const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
         const workspaceDir = getWorkspaceDir(wsId);
         const relSource = strArg('sourceFile') || 'Main.kt';
@@ -10494,6 +10816,127 @@ async function ensureFolioDocsIndexedOnBoot(force = false): Promise<void> {
   }
 }
 
+function startCodespaceBridgeServer() {
+  if (process.env.CODESPACES !== 'true') return;
+  const expectedToken = getOrCreateBridgeToken(false);
+  if (!expectedToken) {
+    console.warn('Codespace bridge disabled: FOLIO_BRIDGE_TOKEN is not configured.');
+    return;
+  }
+
+  const bridgeApp = express();
+  bridgeApp.use(express.json({ limit: '25mb' }));
+
+  bridgeApp.get('/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      bridge: true,
+      host: detectRuntimeHost(),
+      ram: getMemInfoStats(),
+      toolchains: {
+        blender: Boolean(getBlenderBinary()),
+        godot: Boolean(getGodotBinary()),
+        cmake: Boolean(getCmakeBinary()),
+        kotlin: Boolean(getKotlinBinary()),
+      },
+    });
+  });
+
+  bridgeApp.post('/exec', async (req: Request, res: Response) => {
+    if (!timingSafeBearerMatch(req.headers.authorization, expectedToken)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized bridge request.' });
+      return;
+    }
+
+    const { toolName, args, workspaceId, inputFiles } = req.body as {
+      toolName?: string;
+      args?: Record<string, unknown>;
+      workspaceId?: string;
+      inputFiles?: Array<{ path?: string; base64?: string }>;
+    };
+
+    if (!toolName || !CODESPACE_BRIDGE_ALLOWED_TOOLS.has(toolName)) {
+      res.status(400).json({ ok: false, error: 'Unsupported or disallowed remote bridge tool.' });
+      return;
+    }
+
+    try {
+      const wsId = sanitizeWorkspaceId(workspaceId || 'folio-sandbox-1');
+      const workspaceDir = getWorkspaceDir(wsId);
+      await fs.promises.mkdir(workspaceDir, { recursive: true });
+
+      if (Array.isArray(inputFiles)) {
+        for (const item of inputFiles.slice(0, 35)) {
+          if (!item?.path || !item?.base64) continue;
+          const dest = resolveWorkspaceFilePath(workspaceDir, item.path);
+          const buf = Buffer.from(item.base64, 'base64');
+          if (buf.length > 10 * 1024 * 1024) continue;
+          await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+          await fs.promises.writeFile(dest, buf);
+        }
+      }
+
+      const beforeMap = new Map<string, { size: number; mtimeMs: number }>();
+      const preScan = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+      for (const f of preScan.files) {
+        try {
+          const st = await fs.promises.stat(resolveWorkspaceFilePath(workspaceDir, f.path));
+          beforeMap.set(f.path, { size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // ignore
+        }
+      }
+
+      const safeArgs = args && typeof args === 'object' ? { ...args, workspaceId: wsId } : { workspaceId: wsId };
+      const result = await executeChatToolCall(toolName, safeArgs, {
+        ghToken: null,
+        activeWorkspaceId: wsId,
+        isBridgeExec: true,
+      });
+
+      const postScan = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+      const outputFiles: Array<{ path: string; base64: string; size: number }> = [];
+      let totalOutBytes = 0;
+      for (const f of postScan.files) {
+        if (outputFiles.length >= 25) break;
+        try {
+          const full = resolveWorkspaceFilePath(workspaceDir, f.path);
+          const st = await fs.promises.stat(full);
+          const prev = beforeMap.get(f.path);
+          const changed = !prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs;
+          if (!changed || st.size > 12 * 1024 * 1024 || totalOutBytes + st.size > 20 * 1024 * 1024) continue;
+          const bytes = await fs.promises.readFile(full);
+          totalOutBytes += bytes.length;
+          outputFiles.push({ path: f.path, base64: bytes.toString('base64'), size: bytes.length });
+        } catch {
+          // ignore
+        }
+      }
+
+      res.json({
+        ok: true,
+        host: detectRuntimeHost(),
+        freeRamMb: getAvailableRamMb(),
+        result,
+        outputFiles,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Bridge execution failed.',
+      });
+    }
+  });
+
+  const bridgeServer = bridgeApp.listen(FOLIO_BRIDGE_PORT, '0.0.0.0', () => {
+    console.log(`Codespace compute bridge listening on port ${FOLIO_BRIDGE_PORT}`);
+  });
+  bridgeServer.on('error', (err) => {
+    console.warn('Codespace bridge listen skipped:', err instanceof Error ? err.message : err);
+  });
+  bridgeServer.requestTimeout = 300_000;
+}
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -10514,6 +10957,7 @@ async function startServer() {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
     void ensureGitHubCliInstalled();
     void ensureFolioDocsIndexedOnBoot();
+    startCodespaceBridgeServer();
   });
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {

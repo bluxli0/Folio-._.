@@ -12,11 +12,17 @@
     "memory": "8gb",
     "storage": "32gb"
   },
-  "forwardPorts": [3000],
+  "forwardPorts": [3000, 3001],
   "portsAttributes": {
     "3000": {
       "label": "Folio AI Studio",
-      "onAutoForward": "openBrowserOnce"
+      "onAutoForward": "openBrowserOnce",
+      "visibility": "private"
+    },
+    "3001": {
+      "label": "Folio Codespace Bridge (Bearer Auth)",
+      "onAutoForward": "silent",
+      "visibility": "public"
     }
   },
   "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 ffmpeg clang mingw-w64 libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libsm6 libxext6 libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libasound2 && sudo mkdir -p /opt/folio-toolchains && sudo chown -R $(id -un):$(id -gn) /opt/folio-toolchains && python3 scripts/bootstrap_toolchains.py cmake msvc-cmake godot kotlinc blender && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
@@ -24,6 +30,9 @@
   "secrets": {
     "GEMINI_API_KEY": {
       "description": "Google Gemini API key for cloud model calls inside the Codespace"
+    },
+    "FOLIO_BRIDGE_TOKEN": {
+      "description": "Shared secret token authenticating remote tool execution from AI Studio to port 3001"
     }
   },
   "customizations": {
