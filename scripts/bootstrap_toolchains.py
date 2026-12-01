@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """
-Portable Toolchain Bootstrapper for Folio Zero (Update 4.1)
-Installs isolated binaries into /opt/folio-toolchains/ (outside /app/applet so
-the workspace file sync stays fast and never locks up):
-  - cmake      (Portable CMake 3.30.5 + Ninja 1.12.1)
-  - msvc-cmake (CMake Windows/MSVC cross-compilation toolchain .cmake)
-  - godot      (Godot 4.3-stable Linux x64 CLI + multi-platform export presets/templates metadata)
-  - kotlinc    (Kotlin Compiler 2.0.21 + Portable Adoptium Temurin JRE 21)
-  - blender    (Blender 3.6.18 LTS Linux x64)
+Portable Toolchain Bootstrapper for Folio Studio (v4.2+)
+Installs isolated toolchains into /opt/folio-toolchains/ (outside /app/applet so
+workspace file sync stays fast and never locks up):
+  - cmake        (Portable CMake 3.30.5 + Ninja 1.12.1)
+  - msvc-cmake   (CMake Windows/MSVC cross-compilation toolchain .cmake)
+  - godot        (Godot 4.3-stable Linux x64 CLI + multi-platform export presets metadata)
+  - kotlinc      (Kotlin Compiler 2.0.21 + Adoptium Temurin JDK 21)
+  - blender      (Blender 3.6.18 LTS Linux x64)
+  - python-stack (Dedicated Python venv with numpy, pillow, scipy, matplotlib, trimesh, opencv, pypdf)
+  - playwright   (Playwright Python + Headless Chromium browser binaries)
+  - rust         (Rustup + Cargo + rustc + wasm32-unknown-unknown + wasm-pack)
+  - android-sdk  (Gradle 8.10.2 + Android SDK cmdline-tools + platform-tools + API 34)
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import lzma
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -28,8 +33,8 @@ TMP_DL = "/tmp/folio-toolchains-dl"
 
 def _download(url: str, dest: str) -> None:
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "Folio-Zero-Toolchain/4.1"})
-    with urllib.request.urlopen(req, timeout=240) as resp, open(dest, "wb") as out:
+    req = urllib.request.Request(url, headers={"User-Agent": "Folio-Zero-Toolchain/4.2"})
+    with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as out:
         shutil.copyfileobj(resp, out, length=1024 * 256)
 
 
@@ -134,7 +139,6 @@ def install_godot() -> dict:
         except OSError:
             pass
 
-    # Standard Godot 4.3 Export Preset definitions for all target platforms
     presets_catalog = {
         "godotVersion": "4.3-stable",
         "cliBinary": godot_bin,
@@ -159,17 +163,19 @@ def install_kotlin() -> dict:
     kotlin_bin = os.path.join(kotlin_dir, "bin", "kotlinc")
     java_dir = os.path.join(TOOLCHAINS_DIR, "java")
     java_bin = os.path.join(java_dir, "bin", "java")
+    javac_bin = os.path.join(java_dir, "bin", "javac")
 
     os.makedirs(TMP_DL, exist_ok=True)
 
-    if not os.path.exists(java_bin) and not shutil.which("java"):
-        jre_tgz = os.path.join(TMP_DL, "temurin21-jre.tar.gz")
-        jre_url = "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse"
-        _download(jre_url, jre_tgz)
-        extract_tmp = os.path.join(TMP_DL, "jre_extract")
+    # Install full Temurin JDK 21 so both kotlinc and Android Gradle/sdkmanager work
+    if not os.path.exists(javac_bin):
+        jdk_tgz = os.path.join(TMP_DL, "temurin21-jdk.tar.gz")
+        jdk_url = "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse"
+        _download(jdk_url, jdk_tgz)
+        extract_tmp = os.path.join(TMP_DL, "jdk_extract")
         shutil.rmtree(extract_tmp, ignore_errors=True)
         os.makedirs(extract_tmp, exist_ok=True)
-        with tarfile.open(jre_tgz, "r:gz") as tf:
+        with tarfile.open(jdk_tgz, "r:gz") as tf:
             tf.extractall(extract_tmp)
         sub = [os.path.join(extract_tmp, d) for d in os.listdir(extract_tmp) if os.path.isdir(os.path.join(extract_tmp, d))]
         if sub:
@@ -177,7 +183,7 @@ def install_kotlin() -> dict:
             shutil.move(sub[0], java_dir)
         shutil.rmtree(extract_tmp, ignore_errors=True)
         try:
-            os.remove(jre_tgz)
+            os.remove(jdk_tgz)
         except OSError:
             pass
 
@@ -206,6 +212,7 @@ def install_kotlin() -> dict:
         "ok": os.path.exists(kotlin_bin),
         "kotlinc": kotlin_bin,
         "java": java_bin if os.path.exists(java_bin) else shutil.which("java"),
+        "javac": javac_bin if os.path.exists(javac_bin) else shutil.which("javac"),
     }
 
 
@@ -239,19 +246,217 @@ def install_blender() -> dict:
     return {"ok": os.path.exists(blender_bin), "binary": blender_bin}
 
 
+def install_python_stack() -> dict:
+    venv_dir = os.path.join(TOOLCHAINS_DIR, "pyvenv")
+    py_bin = os.path.join(venv_dir, "bin", "python")
+    pip_bin = os.path.join(venv_dir, "bin", "pip")
+    if not os.path.exists(py_bin):
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv_dir], check=True)
+    packages = [
+        "numpy",
+        "pillow",
+        "scipy",
+        "matplotlib",
+        "trimesh",
+        "opencv-python-headless",
+        "pypdf",
+    ]
+    subprocess.run([pip_bin, "install", "--no-cache-dir", "--upgrade", *packages], check=True)
+    return {"ok": os.path.exists(py_bin), "python": py_bin, "packages": packages}
+
+
+def install_playwright() -> dict:
+    venv_dir = os.path.join(TOOLCHAINS_DIR, "pyvenv")
+    py_bin = os.path.join(venv_dir, "bin", "python")
+    pip_bin = os.path.join(venv_dir, "bin", "pip")
+    browsers_dir = os.path.join(TOOLCHAINS_DIR, "ms-playwright")
+    os.makedirs(browsers_dir, exist_ok=True)
+    if not os.path.exists(py_bin):
+        subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv_dir], check=True)
+    subprocess.run([pip_bin, "install", "--no-cache-dir", "--upgrade", "playwright"], check=True)
+    env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": browsers_dir}
+    subprocess.run([py_bin, "-m", "playwright", "install", "chromium"], env=env, check=True)
+    return {"ok": True, "python": py_bin, "browsersPath": browsers_dir}
+
+
+def install_rust() -> dict:
+    cargo_home = os.path.join(TOOLCHAINS_DIR, "cargo")
+    rustup_home = os.path.join(TOOLCHAINS_DIR, "rustup")
+    cargo_bin = os.path.join(cargo_home, "bin", "cargo")
+    rustup_bin = os.path.join(cargo_home, "bin", "rustup")
+    wasm_pack_bin = os.path.join(cargo_home, "bin", "wasm-pack")
+    os.makedirs(cargo_home, exist_ok=True)
+    os.makedirs(rustup_home, exist_ok=True)
+    os.makedirs(TMP_DL, exist_ok=True)
+
+    env = {
+        **os.environ,
+        "CARGO_HOME": cargo_home,
+        "RUSTUP_HOME": rustup_home,
+        "PATH": f"{os.path.join(cargo_home, 'bin')}:{os.environ.get('PATH', '')}",
+    }
+
+    if not os.path.exists(cargo_bin):
+        rustup_init = os.path.join(TMP_DL, "rustup-init.sh")
+        _download("https://sh.rustup.rs", rustup_init)
+        _chmod_x(rustup_init)
+        subprocess.run([rustup_init, "-y", "--no-modify-path", "--profile", "minimal"], env=env, check=True)
+        try:
+            os.remove(rustup_init)
+        except OSError:
+            pass
+
+    if os.path.exists(rustup_bin):
+        subprocess.run([rustup_bin, "target", "add", "wasm32-unknown-unknown"], env=env, check=True)
+
+    if not os.path.exists(wasm_pack_bin):
+        wp_tgz = os.path.join(TMP_DL, "wasm-pack.tar.gz")
+        wp_url = "https://github.com/rustwasm/wasm-pack/releases/download/v0.13.1/wasm-pack-v0.13.1-x86_64-unknown-linux-musl.tar.gz"
+        _download(wp_url, wp_tgz)
+        extract_tmp = os.path.join(TMP_DL, "wp_extract")
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        os.makedirs(extract_tmp, exist_ok=True)
+        with tarfile.open(wp_tgz, "r:gz") as tf:
+            tf.extractall(extract_tmp)
+        for root, _dirs, files in os.walk(extract_tmp):
+            if "wasm-pack" in files:
+                shutil.move(os.path.join(root, "wasm-pack"), wasm_pack_bin)
+                _chmod_x(wasm_pack_bin)
+                break
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        try:
+            os.remove(wp_tgz)
+        except OSError:
+            pass
+
+    return {
+        "ok": os.path.exists(cargo_bin),
+        "cargo": cargo_bin,
+        "wasmPack": wasm_pack_bin if os.path.exists(wasm_pack_bin) else None,
+    }
+
+
+def install_android_sdk() -> dict:
+    install_kotlin()  # Ensures Adoptium JDK 21 is present
+    java_home = os.path.join(TOOLCHAINS_DIR, "java")
+    gradle_dir = os.path.join(TOOLCHAINS_DIR, "gradle")
+    gradle_bin = os.path.join(gradle_dir, "bin", "gradle")
+    android_home = os.path.join(TOOLCHAINS_DIR, "android-sdk")
+    cmdline_latest = os.path.join(android_home, "cmdline-tools", "latest")
+    sdkmanager = os.path.join(cmdline_latest, "bin", "sdkmanager")
+    os.makedirs(TMP_DL, exist_ok=True)
+
+    if not os.path.exists(gradle_bin):
+        gr_zip = os.path.join(TMP_DL, "gradle.zip")
+        gr_url = "https://services.gradle.org/distributions/gradle-8.10.2-bin.zip"
+        _download(gr_url, gr_zip)
+        extract_tmp = os.path.join(TMP_DL, "gradle_extract")
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        os.makedirs(extract_tmp, exist_ok=True)
+        with zipfile.ZipFile(gr_zip, "r") as zf:
+            zf.extractall(extract_tmp)
+        sub = [os.path.join(extract_tmp, d) for d in os.listdir(extract_tmp) if os.path.isdir(os.path.join(extract_tmp, d))]
+        if sub:
+            shutil.rmtree(gradle_dir, ignore_errors=True)
+            shutil.move(sub[0], gradle_dir)
+        _chmod_x(gradle_bin)
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        try:
+            os.remove(gr_zip)
+        except OSError:
+            pass
+
+    if not os.path.exists(sdkmanager):
+        cmd_zip = os.path.join(TMP_DL, "android-cmdline.zip")
+        cmd_url = "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+        _download(cmd_url, cmd_zip)
+        extract_tmp = os.path.join(TMP_DL, "android_extract")
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        os.makedirs(extract_tmp, exist_ok=True)
+        with zipfile.ZipFile(cmd_zip, "r") as zf:
+            zf.extractall(extract_tmp)
+        src_tools = os.path.join(extract_tmp, "cmdline-tools")
+        if os.path.isdir(src_tools):
+            os.makedirs(os.path.dirname(cmdline_latest), exist_ok=True)
+            shutil.rmtree(cmdline_latest, ignore_errors=True)
+            shutil.move(src_tools, cmdline_latest)
+        for exe in ("sdkmanager", "avdmanager"):
+            _chmod_x(os.path.join(cmdline_latest, "bin", exe))
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        try:
+            os.remove(cmd_zip)
+        except OSError:
+            pass
+
+    if os.path.exists(sdkmanager):
+        env = {
+            **os.environ,
+            "JAVA_HOME": java_home,
+            "ANDROID_HOME": android_home,
+            "ANDROID_SDK_ROOT": android_home,
+            "PATH": f"{os.path.join(java_home, 'bin')}:{os.environ.get('PATH', '')}",
+        }
+        subprocess.run(
+            [sdkmanager, f"--sdk_root={android_home}", "--licenses"],
+            input="y\n" * 20,
+            text=True,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            [
+                sdkmanager,
+                f"--sdk_root={android_home}",
+                "platform-tools",
+                "platforms;android-34",
+                "build-tools;34.0.0",
+            ],
+            input="y\n" * 10,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    return {
+        "ok": os.path.exists(gradle_bin) and os.path.exists(sdkmanager),
+        "gradle": gradle_bin,
+        "androidHome": android_home,
+        "sdkmanager": sdkmanager,
+    }
+
+
 def main() -> int:
-    targets = set(sys.argv[1:]) or {"cmake", "msvc-cmake", "godot", "kotlinc", "blender"}
+    targets = set(sys.argv[1:]) or {
+        "cmake",
+        "msvc-cmake",
+        "godot",
+        "kotlinc",
+        "blender",
+        "python-stack",
+        "playwright",
+        "rust",
+        "android-sdk",
+    }
     results = {}
-    if "msvc-cmake" in targets:
-        results["msvc-cmake"] = setup_msvc_cmake_toolchain()
-    if "cmake" in targets:
-        results["cmake"] = install_cmake()
-    if "godot" in targets:
-        results["godot"] = install_godot()
-    if "kotlinc" in targets:
-        results["kotlinc"] = install_kotlin()
-    if "blender" in targets:
-        results["blender"] = install_blender()
+    runners = [
+        ("msvc-cmake", setup_msvc_cmake_toolchain),
+        ("cmake", install_cmake),
+        ("godot", install_godot),
+        ("kotlinc", install_kotlin),
+        ("blender", install_blender),
+        ("python-stack", install_python_stack),
+        ("playwright", install_playwright),
+        ("rust", install_rust),
+        ("android-sdk", install_android_sdk),
+    ]
+    for name, fn in runners:
+        if name in targets:
+            try:
+                results[name] = fn()
+            except Exception as exc:
+                results[name] = {"ok": False, "error": str(exc)}
     print(json.dumps(results, indent=2))
     return 0
 

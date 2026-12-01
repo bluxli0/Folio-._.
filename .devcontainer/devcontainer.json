@@ -1,5 +1,5 @@
 {
-  "name": "Folio Studio (Node 22 + Python 3 + SQLite)",
+  "name": "Folio Studio (8 GB Full-Stack, 3D, Media, Browser QA & Mobile)",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:1-22-bookworm",
   "features": {
     "ghcr.io/devcontainers/features/python:1": {
@@ -11,6 +11,15 @@
     "cpus": 2,
     "memory": "8gb",
     "storage": "32gb"
+  },
+  "remoteEnv": {
+    "CARGO_HOME": "/opt/folio-toolchains/cargo",
+    "RUSTUP_HOME": "/opt/folio-toolchains/rustup",
+    "PLAYWRIGHT_BROWSERS_PATH": "/opt/folio-toolchains/ms-playwright",
+    "ANDROID_HOME": "/opt/folio-toolchains/android-sdk",
+    "ANDROID_SDK_ROOT": "/opt/folio-toolchains/android-sdk",
+    "JAVA_HOME": "/opt/folio-toolchains/java",
+    "PATH": "/opt/folio-toolchains/pyvenv/bin:/opt/folio-toolchains/cargo/bin:/opt/folio-toolchains/kotlinc/bin:/opt/folio-toolchains/java/bin:/opt/folio-toolchains/cmake-dist/bin:/opt/folio-toolchains/godot:/opt/folio-toolchains/blender:/opt/folio-toolchains/gradle/bin:/opt/folio-toolchains/android-sdk/platform-tools:/opt/folio-toolchains/android-sdk/cmdline-tools/latest/bin:${containerEnv:PATH}"
   },
   "forwardPorts": [3000, 3001],
   "portsAttributes": {
@@ -25,7 +34,7 @@
       "visibility": "public"
     }
   },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 ffmpeg clang mingw-w64 libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libsm6 libxext6 libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libasound2 && sudo mkdir -p /opt/folio-toolchains && sudo chown -R $(id -un):$(id -gn) /opt/folio-toolchains && python3 scripts/bootstrap_toolchains.py cmake msvc-cmake godot kotlinc blender && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 ffmpeg clang mingw-w64 python3-venv python3-pip pkg-config libssl-dev poppler-utils imagemagick pandoc librsvg2-bin libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libsm6 libxext6 libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libasound2 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libdbus-1-3 libatspi2.0-0 libxcomposite1 libxdamage1 libxfixes3 libgbm1 libpango-1.0-0 libcairo2 && sudo mkdir -p /opt/folio-toolchains && sudo chown -R $(id -un):$(id -gn) /opt/folio-toolchains && python3 scripts/bootstrap_toolchains.py cmake msvc-cmake godot kotlinc blender python-stack playwright rust android-sdk && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
   "postStartCommand": "nohup npm run dev > /tmp/folio-dev.log 2>&1 &",
   "secrets": {
     "GEMINI_API_KEY": {

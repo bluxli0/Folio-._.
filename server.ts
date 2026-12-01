@@ -887,6 +887,150 @@ function getMingwGxxBinary(): string | null {
   return null;
 }
 
+function getPythonVenvBinary(): string {
+  if (fs.existsSync('/opt/folio-toolchains/pyvenv/bin/python')) {
+    return '/opt/folio-toolchains/pyvenv/bin/python';
+  }
+  return 'python3';
+}
+
+function hasPythonPackages(): boolean {
+  return fs.existsSync('/opt/folio-toolchains/pyvenv/bin/python');
+}
+
+function hasPlaywrightInstalled(): boolean {
+  return (
+    fs.existsSync('/opt/folio-toolchains/ms-playwright') &&
+    fs.existsSync('/opt/folio-toolchains/pyvenv/bin/playwright')
+  );
+}
+
+function getCargoBinary(): string | null {
+  if (fs.existsSync('/opt/folio-toolchains/cargo/bin/cargo')) return '/opt/folio-toolchains/cargo/bin/cargo';
+  if (fs.existsSync('/usr/local/cargo/bin/cargo')) return '/usr/local/cargo/bin/cargo';
+  if (fs.existsSync('/usr/bin/cargo')) return '/usr/bin/cargo';
+  return null;
+}
+
+function getWasmPackBinary(): string | null {
+  if (fs.existsSync('/opt/folio-toolchains/cargo/bin/wasm-pack')) return '/opt/folio-toolchains/cargo/bin/wasm-pack';
+  if (fs.existsSync('/usr/local/bin/wasm-pack')) return '/usr/local/bin/wasm-pack';
+  return null;
+}
+
+function getPdftoppmBinary(): string | null {
+  if (fs.existsSync('/usr/bin/pdftoppm')) return '/usr/bin/pdftoppm';
+  if (fs.existsSync('/usr/local/bin/pdftoppm')) return '/usr/local/bin/pdftoppm';
+  return null;
+}
+
+function getPandocBinary(): string | null {
+  if (fs.existsSync('/usr/bin/pandoc')) return '/usr/bin/pandoc';
+  if (fs.existsSync('/usr/local/bin/pandoc')) return '/usr/local/bin/pandoc';
+  return null;
+}
+
+function getImageMagickBinary(): string | null {
+  if (fs.existsSync('/usr/bin/magick')) return '/usr/bin/magick';
+  if (fs.existsSync('/usr/bin/convert')) return '/usr/bin/convert';
+  return null;
+}
+
+function getAndroidSdkDir(): string | null {
+  if (fs.existsSync('/opt/folio-toolchains/android-sdk/cmdline-tools/latest/bin/sdkmanager')) {
+    return '/opt/folio-toolchains/android-sdk';
+  }
+  return null;
+}
+
+function getGradleBinary(): string | null {
+  if (fs.existsSync('/opt/folio-toolchains/gradle/bin/gradle')) return '/opt/folio-toolchains/gradle/bin/gradle';
+  if (fs.existsSync('/usr/bin/gradle')) return '/usr/bin/gradle';
+  return null;
+}
+
+function getCodespaceToolchainEnv(extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const toolchainPaths = [
+    '/opt/folio-toolchains/pyvenv/bin',
+    '/opt/folio-toolchains/cargo/bin',
+    '/opt/folio-toolchains/kotlinc/bin',
+    '/opt/folio-toolchains/java/bin',
+    '/opt/folio-toolchains/cmake-dist/bin',
+    '/opt/folio-toolchains/godot',
+    '/opt/folio-toolchains/blender',
+    '/opt/folio-toolchains/gradle/bin',
+    '/opt/folio-toolchains/android-sdk/platform-tools',
+    '/opt/folio-toolchains/android-sdk/cmdline-tools/latest/bin',
+  ].join(':');
+  return {
+    ...process.env,
+    CARGO_HOME: '/opt/folio-toolchains/cargo',
+    RUSTUP_HOME: '/opt/folio-toolchains/rustup',
+    PLAYWRIGHT_BROWSERS_PATH: '/opt/folio-toolchains/ms-playwright',
+    ANDROID_HOME: '/opt/folio-toolchains/android-sdk',
+    ANDROID_SDK_ROOT: '/opt/folio-toolchains/android-sdk',
+    JAVA_HOME: '/opt/folio-toolchains/java',
+    PATH: `${toolchainPaths}:${process.env.PATH || '/usr/local/bin:/usr/bin:/bin'}`,
+    ...extraEnv,
+  };
+}
+
+function resolvePlaywrightTargetUrl(
+  rawUrl: string,
+  wsId: string,
+  workspaceFile: string
+): { ok: true; url: string } | { ok: false; error: string } {
+  const localOrigin = `http://127.0.0.1:${PORT}`;
+  if (!rawUrl) {
+    const cleanFile = (workspaceFile || 'index.html').replace(/^[/\\]+/, '').replace(/\.\./g, '');
+    return {
+      ok: true,
+      url: `${localOrigin}/workspace-site/${encodeURIComponent(wsId)}/${cleanFile
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/')}`,
+    };
+  }
+  if (rawUrl.startsWith('/workspace-site/') || rawUrl === '/') {
+    return { ok: true, url: `${localOrigin}${rawUrl}` };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return { ok: false, error: `Invalid URL "${rawUrl}".` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only http/https URLs are permitted.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLocalStudioPort =
+    (host === '127.0.0.1' || host === 'localhost') &&
+    (parsed.port === String(PORT) || (!parsed.port && PORT === 80));
+  if (isLocalStudioPort) {
+    return { ok: true, url: parsed.toString() };
+  }
+  // Block private, loopback, link-local, and cloud metadata addresses on external URLs
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === 'metadata.google.internal' ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^fc00:|^fd00:|^fe80:/i.test(host.replace(/^\[|\]$/g, ''))
+  ) {
+    return { ok: false, error: `Blocked private or restricted target host "${host}".` };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
 function detectRuntimeHost(): string {
   if (process.env.CODESPACES === 'true') {
     const csName = (process.env.CODESPACE_NAME || '').trim();
@@ -1214,6 +1358,15 @@ function getSystemHealthSnapshot() {
       kotlinInstalled: Boolean(getKotlinBinary()),
       ghInstalled: Boolean(getGitHubCliBinary()),
       ffmpegInstalled: fs.existsSync('/usr/bin/ffmpeg') || fs.existsSync('/usr/local/bin/ffmpeg'),
+      pythonStackInstalled: hasPythonPackages(),
+      playwrightInstalled: hasPlaywrightInstalled(),
+      rustInstalled: Boolean(getCargoBinary()),
+      wasmPackInstalled: Boolean(getWasmPackBinary()),
+      popplerInstalled: Boolean(getPdftoppmBinary()),
+      pandocInstalled: Boolean(getPandocBinary()),
+      imageMagickInstalled: Boolean(getImageMagickBinary()),
+      androidSdkInstalled: Boolean(getAndroidSdkDir()),
+      gradleInstalled: Boolean(getGradleBinary()),
     },
     backupsCount: listFolioBackups().length,
     timestamp: new Date().toISOString(),
@@ -1713,6 +1866,11 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
   const godotBin = needsEnvDetails ? getGodotBinary() : null;
   const cmakeBin = needsEnvDetails ? getCmakeBinary() : null;
   const kotlincBin = needsEnvDetails ? getKotlinBinary() : null;
+  const hasPyStack = needsEnvDetails && hasPythonPackages();
+  const hasPw = needsEnvDetails && hasPlaywrightInstalled();
+  const hasRust = needsEnvDetails && Boolean(getCargoBinary());
+  const hasPoppler = needsEnvDetails && Boolean(getPdftoppmBinary());
+  const hasAndroid = needsEnvDetails && Boolean(getAndroidSdkDir());
   const runtimeHost = detectRuntimeHost();
   const memNow = getMemInfoStats();
   const cpuCount = os.cpus().length;
@@ -1743,13 +1901,13 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
     ghCodespaces.find((c) => c.repo.toLowerCase().includes('folio')) || ghCodespaces[0] || null;
   const primaryComputeHint =
     process.env.CODESPACES !== 'true' && primaryCodespace
-      ? ` | PRIMARY COMPUTE WORKSPACE: GitHub Codespace ${primaryCodespace.name} (${primaryCodespace.state}, 8 GB RAM, 32 GB disk, Blender 3.6 + Godot 4.3 + CMake + Kotlin + FFmpeg) — blender_cli, godot_cli, cmake_build, and kotlin_compile automatically wake & execute inside this Codespace and sync outputs back; NEVER claim Blender/Godot isn't installed!`
+      ? ` | PRIMARY COMPUTE WORKSPACE: GitHub Codespace ${primaryCodespace.name} (${primaryCodespace.state}, 8 GB RAM, 32 GB disk, Blender 3.6 + Godot 4.3 + CMake + Kotlin + Android SDK/Gradle + Rust/wasm-pack + Playwright Chromium + NumPy/Pillow/OpenCV/Trimesh + Poppler/Pandoc/ImageMagick + FFmpeg) — blender_cli, godot_cli, cmake_build, kotlin_compile, python_exec, playwright_inspect, ffmpeg_cli, pdf_inspect, rust_build, and codespace_exec automatically route to & sync outputs from this Codespace; NEVER claim Blender/Godot/Playwright/Rust isn't installed!`
       : '';
 
   const LIVE_ENV_CONTEXT = needsEnvDetails
     ? `ENV (${FOLIO_CURRENT_VERSION} on ${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB free (Swap ${memNow.swapTotalMb} MB, ${cpuCount} CPU${diskSummary}) | GitHub ${
         ghUserSummary ? `@${ghUserSummary.login}` : 'public'
-      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files${codespacesSummary}${primaryComputeHint}`
+      } (gh:${ghCliPath ? 'on' : 'off'}) | Godot:${godotBin ? 'on' : 'off'} CMake:${cmakeBin ? 'on' : 'off'} Kotlin:${kotlincBin ? 'on' : 'off'} Blender:${blenderBin ? 'on' : 'obj-fallback'} FFmpeg:${hasFfmpeg ? 'on' : 'off'} PyStack:${hasPyStack ? 'on' : 'off'} Playwright:${hasPw ? 'on' : 'off'} Rust:${hasRust ? 'on' : 'off'} Poppler:${hasPoppler ? 'on' : 'off'} Android:${hasAndroid ? 'on' : 'off'} | WS "${activeWsId}": ${activeWsScan.files.length} files${codespacesSummary}${primaryComputeHint}`
     : `ENV (${runtimeHost}): RAM ${memNow.freeRamMb}/${memNow.totalRamMb} MB | WS "${activeWsId}": ${activeWsScan.files.length} file(s)${primaryComputeHint}`;
 
   const creativeIntents = detectCreativeIntents(messages);
@@ -2338,7 +2496,7 @@ Write your substantive response strictly as clean, executable, well-commented co
 
           const toolResult = { ...rawToolResult };
           const inlineFrames = Array.isArray((toolResult as { _inlineFrames?: unknown })._inlineFrames)
-            ? ((toolResult as { _inlineFrames?: Array<{ label: string; data: string }> })._inlineFrames || [])
+            ? ((toolResult as { _inlineFrames?: Array<{ label: string; data: string; mimeType?: string }> })._inlineFrames || [])
             : [];
           if ('_inlineFrames' in toolResult) {
             delete (toolResult as { _inlineFrames?: unknown })._inlineFrames;
@@ -2347,7 +2505,7 @@ Write your substantive response strictly as clean, executable, well-commented co
             if (fr?.data) {
               extraToolVisionParts.push({ text: fr.label });
               extraToolVisionParts.push({
-                inlineData: { mimeType: 'image/jpeg', data: fr.data },
+                inlineData: { mimeType: fr.mimeType || 'image/jpeg', data: fr.data },
               });
             }
           }
@@ -7978,6 +8136,12 @@ const CODESPACE_BRIDGE_ALLOWED_TOOLS = new Set([
   'godot_cli',
   'cmake_build',
   'kotlin_compile',
+  'python_exec',
+  'playwright_inspect',
+  'ffmpeg_cli',
+  'pdf_inspect',
+  'rust_build',
+  'codespace_exec',
   'workspace_list',
   'workspace_read_file',
 ]);
@@ -8131,12 +8295,33 @@ async function dispatchToolToCodespace(
         await fs.promises.mkdir(path.dirname(dest), { recursive: true });
         await fs.promises.writeFile(dest, bytes);
         const ext = path.extname(outFile.path).toLowerCase();
-        const isText = ext === '.obj' || ext === '.mtl' || ext === '.py' || ext === '.gd' || ext === '.txt' || ext === '.json' || ext === '.cfg' || ext === '.tscn';
+        const isText = [
+          '.obj', '.mtl', '.py', '.gd', '.txt', '.json', '.cfg', '.tscn',
+          '.html', '.css', '.js', '.ts', '.tsx', '.rs', '.toml', '.md', '.csv', '.svg',
+        ].includes(ext);
         const mime =
           ext === '.png'
             ? 'image/png'
+            : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : ext === '.webp'
+            ? 'image/webp'
+            : ext === '.gif'
+            ? 'image/gif'
+            : ext === '.svg'
+            ? 'image/svg+xml'
+            : ext === '.pdf'
+            ? 'application/pdf'
+            : ext === '.mp4'
+            ? 'video/mp4'
+            : ext === '.webm'
+            ? 'video/webm'
             : ext === '.glb'
             ? 'model/gltf-binary'
+            : ext === '.wasm'
+            ? 'application/wasm'
+            : ext === '.apk'
+            ? 'application/vnd.android.package-archive'
             : isText
             ? 'text/plain'
             : 'application/octet-stream';
@@ -8860,6 +9045,178 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
           },
         },
         required: ['fileId'],
+      },
+    },
+    {
+      name: 'python_exec',
+      description:
+        'Execute Python 3.12 scripts with NumPy, Pillow, SciPy, Matplotlib, Trimesh, OpenCV, and pypdf inside the active workspace (automatically routes to the 8 GB GitHub Codespace whenever those libraries or memory are absent locally). Any generated PNG/JPEG plots or renders are returned visually.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          pythonCode: {
+            type: Type.STRING,
+            description: 'Python source code to execute.',
+          },
+          scriptPath: {
+            type: Type.STRING,
+            description: 'Optional workspace filename (defaults to ".folio_run.py").',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+          preferCodespace: {
+            type: Type.BOOLEAN,
+            description: 'Force routing to the 8 GB GitHub Codespace compute bridge.',
+          },
+        },
+        required: ['pythonCode'],
+      },
+    },
+    {
+      name: 'playwright_inspect',
+      description:
+        'Launch headless Chromium via Playwright (automatically routed to the 8 GB Codespace) to open a workspace HTML file or preview URL, check console/page errors and layout overflow, and return a screenshot visually so you can inspect the live UI.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          workspaceFile: {
+            type: Type.STRING,
+            description: 'Relative HTML path in workspace (defaults to "index.html").',
+          },
+          url: {
+            type: Type.STRING,
+            description: 'Optional preview URL (e.g. "/workspace-site/folio-sandbox-1/index.html" or public https URL).',
+          },
+          screenshotPath: {
+            type: Type.STRING,
+            description: 'Relative output path for captured JPEG screenshot (defaults to "preview_screenshot.jpg").',
+          },
+          viewportWidth: {
+            type: Type.INTEGER,
+            description: 'Viewport width in pixels (default 1280, e.g. 390 for mobile).',
+          },
+          viewportHeight: {
+            type: Type.INTEGER,
+            description: 'Viewport height in pixels (default 800, e.g. 844 for mobile).',
+          },
+          waitMs: {
+            type: Type.INTEGER,
+            description: 'Extra settle delay in ms after load (default 800, max 8000).',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+        },
+      },
+    },
+    {
+      name: 'ffmpeg_cli',
+      description:
+        'Run FFmpeg or FFprobe directly inside the workspace with an explicit argv array (no shell). Offloads to the 8 GB GitHub Codespace when RAM is tight or preferCodespace=true.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          tool: {
+            type: Type.STRING,
+            description: '"ffmpeg" (default) or "ffprobe"',
+          },
+          args: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Argument array passed safely to ffmpeg/ffprobe inside the workspace directory.',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+          preferCodespace: {
+            type: Type.BOOLEAN,
+            description: 'Force running inside the 8 GB GitHub Codespace.',
+          },
+        },
+        required: ['args'],
+      },
+    },
+    {
+      name: 'pdf_inspect',
+      description:
+        'Render pages of a PDF file (from Folio SQLite dbFileId or workspace filePath) into images via Poppler pdftoppm + pypdf text extraction so you can visually inspect diagrams, tables, and scanned PDFs.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          dbFileId: {
+            type: Type.STRING,
+            description: 'Database fileId of an uploaded PDF.',
+          },
+          filePath: {
+            type: Type.STRING,
+            description: 'Relative workspace path to a PDF file (used if dbFileId omitted).',
+          },
+          startPage: {
+            type: Type.INTEGER,
+            description: '1-based start page (default 1).',
+          },
+          endPage: {
+            type: Type.INTEGER,
+            description: '1-based end page (default startPage + 3, max 6 pages per call).',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+        },
+      },
+    },
+    {
+      name: 'rust_build',
+      description:
+        'Run Cargo or wasm-pack in the 8 GB GitHub Codespace to compile/test Rust crates or WebAssembly (.wasm) packages inside a workspace folder.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: {
+            type: Type.STRING,
+            description: '"check" | "build" | "run" | "test" | "wasm_pack"',
+          },
+          projectDir: {
+            type: Type.STRING,
+            description: 'Relative directory containing Cargo.toml (defaults to ".").',
+          },
+          release: {
+            type: Type.BOOLEAN,
+            description: 'Build in --release mode.',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+        },
+      },
+    },
+    {
+      name: 'codespace_exec',
+      description:
+        'Execute a build, toolchain check, or automation command directly inside your 8 GB GitHub Codespace with full access to Python Stack, Playwright, Rust, Android SDK/Gradle, Kotlin, CMake, Godot, Blender, Poppler, Pandoc, and ImageMagick.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          command: {
+            type: Type.STRING,
+            description: 'Shell command to run inside the Codespace workspace directory.',
+          },
+          workspaceId: {
+            type: Type.STRING,
+            description: 'Optional workspace ID.',
+          },
+          timeoutMs: {
+            type: Type.INTEGER,
+            description: 'Optional timeout in ms (default 60000, max 120000).',
+          },
+        },
+        required: ['command'],
       },
     },
   ];
@@ -10922,6 +11279,517 @@ run().then(res => console.log('META_RESULT:', JSON.stringify(res ?? { ok: true }
         };
       }
 
+      case 'python_exec': {
+        const pythonCode = typeof args.pythonCode === 'string' ? args.pythonCode : '';
+        if (!pythonCode.trim()) return { error: 'pythonCode is required.' };
+        const freeRamMb = getAvailableRamMb();
+        const preferCodespace = args.preferCodespace === true;
+        if (
+          !ctx.isBridgeExec &&
+          process.env.CODESPACES !== 'true' &&
+          (!hasPythonPackages() || preferCodespace || freeRamMb < 650) &&
+          ctx.ghToken
+        ) {
+          const remoteRes = await dispatchToolToCodespace('python_exec', args, ctx);
+          if (remoteRes) return remoteRes;
+        }
+
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        await fs.promises.mkdir(workspaceDir, { recursive: true });
+        const relScript = strArg('scriptPath') || '.folio_run.py';
+        const fullScript = resolveWorkspaceFilePath(workspaceDir, relScript);
+        await fs.promises.mkdir(path.dirname(fullScript), { recursive: true });
+
+        const preFiles = new Map<string, number>();
+        const beforeScan = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+        for (const f of beforeScan.files) {
+          try {
+            const st = await fs.promises.stat(resolveWorkspaceFilePath(workspaceDir, f.path));
+            preFiles.set(f.path, st.mtimeMs);
+          } catch {
+            // ignore
+          }
+        }
+
+        await fs.promises.writeFile(fullScript, pythonCode, 'utf8');
+        const pyBin = getPythonVenvBinary();
+        const out = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+          const cp = spawn(pyBin, [fullScript], {
+            cwd: workspaceDir,
+            env: getCodespaceToolchainEnv({ MPLBACKEND: 'Agg' }),
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '', stderr = '';
+          const t = setTimeout(() => cp.kill('SIGKILL'), 60000);
+          cp.stdout.on('data', (d) => { if (stdout.length < 32000) stdout += d.toString(); });
+          cp.stderr.on('data', (d) => { if (stderr.length < 16000) stderr += d.toString(); });
+          cp.on('close', (c) => { clearTimeout(t); resolve({ stdout, stderr, exitCode: c ?? 0 }); });
+          cp.on('error', (e) => { clearTimeout(t); resolve({ stdout: '', stderr: e.message, exitCode: 1 }); });
+        });
+
+        if (relScript === '.folio_run.py') {
+          await fs.promises.unlink(fullScript).catch(() => {});
+        }
+
+        const afterScan = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+        const newImages: Array<{ label: string; mimeType: string; data: string }> = [];
+        for (const f of afterScan.files) {
+          if (newImages.length >= 4) break;
+          const ext = path.extname(f.path).toLowerCase();
+          if (ext !== '.png' && ext !== '.jpg' && ext !== '.jpeg') continue;
+          try {
+            const fp = resolveWorkspaceFilePath(workspaceDir, f.path);
+            const st = await fs.promises.stat(fp);
+            const prevMtime = preFiles.get(f.path);
+            if ((!prevMtime || st.mtimeMs > prevMtime) && st.size <= 3 * 1024 * 1024) {
+              const b64 = (await fs.promises.readFile(fp)).toString('base64');
+              newImages.push({
+                label: `[Python output image: ${f.path}]`,
+                mimeType: ext === '.png' ? 'image/png' : 'image/jpeg',
+                data: b64,
+              });
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        return {
+          ok: out.exitCode === 0,
+          pythonBinary: pyBin,
+          hasScientificStack: hasPythonPackages(),
+          exitCode: out.exitCode,
+          stdout: out.stdout,
+          stderr: out.stderr,
+          ...(newImages.length > 0 ? { _inlineFrames: newImages } : {}),
+        };
+      }
+
+      case 'playwright_inspect': {
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        const rawUrl = strArg('url');
+        const wsFile = strArg('workspaceFile') || 'index.html';
+        const target = resolvePlaywrightTargetUrl(rawUrl, wsId, wsFile);
+        if ('error' in target) return { error: target.error };
+        if (!('url' in target)) return { error: 'Invalid target URL.' };
+
+        if (
+          !ctx.isBridgeExec &&
+          process.env.CODESPACES !== 'true' &&
+          !hasPlaywrightInstalled() &&
+          ctx.ghToken
+        ) {
+          const remoteRes = await dispatchToolToCodespace('playwright_inspect', args, ctx);
+          if (remoteRes) return remoteRes;
+        }
+        if (!hasPlaywrightInstalled()) {
+          return {
+            error:
+              'Playwright + Chromium is not installed in the local sandbox and no live Codespace bridge responded. Run bootstrap_toolchains.py playwright inside your Codespace.',
+          };
+        }
+
+        await fs.promises.mkdir(workspaceDir, { recursive: true });
+
+        const screenshotRel = strArg('screenshotPath') || 'preview_screenshot.jpg';
+        const screenshotFull = resolveWorkspaceFilePath(workspaceDir, screenshotRel);
+        await fs.promises.mkdir(path.dirname(screenshotFull), { recursive: true });
+
+        const vw =
+          typeof args.viewportWidth === 'number'
+            ? Math.max(320, Math.min(2560, Math.round(args.viewportWidth)))
+            : 1280;
+        const vh =
+          typeof args.viewportHeight === 'number'
+            ? Math.max(320, Math.min(2560, Math.round(args.viewportHeight)))
+            : 800;
+        const waitMs =
+          typeof args.waitMs === 'number'
+            ? Math.max(100, Math.min(8000, Math.round(args.waitMs)))
+            : 800;
+
+        const pwScriptPath = path.join(workspaceDir, '.folio_pw_inspect.py');
+        const pwScript = `
+import json, sys
+from playwright.sync_api import sync_playwright
+
+target_url = ${JSON.stringify(target.url)}
+shot_path = ${JSON.stringify(screenshotFull)}
+vw, vh, wait_ms = ${vw}, ${vh}, ${waitMs}
+
+console_errors = []
+page_errors = []
+failed_requests = []
+
+with sync_playwright() as p:
+    browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+    page = browser.new_page(viewport={"width": vw, "height": vh})
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("requestfailed", lambda req: failed_requests.append(f"{req.method} {req.url}: {req.failure}"))
+    resp = page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+    page.wait_for_timeout(wait_ms)
+    metrics = page.evaluate("""() => ({
+        title: document.title || "",
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        scrollHeight: document.documentElement.scrollHeight,
+        horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        textPreview: (document.body ? document.body.innerText : "").slice(0, 1200)
+    })""")
+    page.screenshot(path=shot_path, type="jpeg", quality=82, full_page=False)
+    status = resp.status if resp else None
+    browser.close()
+
+print(json.dumps({
+    "ok": True,
+    "status": status,
+    "url": target_url,
+    "viewport": {"width": vw, "height": vh},
+    "metrics": metrics,
+    "consoleErrors": console_errors[:20],
+    "pageErrors": page_errors[:20],
+    "failedRequests": failed_requests[:20]
+}))
+`;
+        await fs.promises.writeFile(pwScriptPath, pwScript.trim(), 'utf8');
+        const pyBin = getPythonVenvBinary();
+        const out = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+          const cp = spawn(pyBin, [pwScriptPath], {
+            cwd: workspaceDir,
+            env: getCodespaceToolchainEnv(),
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '', stderr = '';
+          const t = setTimeout(() => cp.kill('SIGKILL'), 45000);
+          cp.stdout.on('data', (d) => { stdout += d.toString(); });
+          cp.stderr.on('data', (d) => { stderr += d.toString(); });
+          cp.on('close', (c) => { clearTimeout(t); resolve({ stdout, stderr, exitCode: c ?? 0 }); });
+          cp.on('error', (e) => { clearTimeout(t); resolve({ stdout: '', stderr: e.message, exitCode: 1 }); });
+        });
+        await fs.promises.unlink(pwScriptPath).catch(() => {});
+
+        if (out.exitCode !== 0) {
+          return {
+            ok: false,
+            error: out.stderr || out.stdout || 'Playwright inspection failed.',
+          };
+        }
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(out.stdout.trim()) as Record<string, unknown>;
+        } catch {
+          parsed = { rawStdout: out.stdout.slice(0, 4000) };
+        }
+        let shotBase64: string | null = null;
+        if (fs.existsSync(screenshotFull)) {
+          shotBase64 = (await fs.promises.readFile(screenshotFull)).toString('base64');
+        }
+        return {
+          ...parsed,
+          screenshotPath: screenshotRel,
+          ...(shotBase64
+            ? {
+                _inlineFrames: [
+                  {
+                    label: `[Playwright Chromium ${vw}x${vh} Screenshot: ${screenshotRel}]`,
+                    mimeType: 'image/jpeg',
+                    data: shotBase64,
+                  },
+                ],
+              }
+            : {}),
+        };
+      }
+
+      case 'ffmpeg_cli': {
+        const rawArgs = Array.isArray(args.args)
+          ? (args.args as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [];
+        if (rawArgs.length === 0) {
+          return { error: 'args array is required for ffmpeg_cli.' };
+        }
+        if (rawArgs.length > 64) {
+          return { error: 'Too many arguments (max 64).' };
+        }
+        for (const a of rawArgs) {
+          if (
+            /(?:^|[\\/])\.\.(?:$|[\\/])/.test(a) ||
+            (a.startsWith('/') && a !== '/dev/null')
+          ) {
+            return { error: `Unsafe path argument rejected: "${a}". Keep all paths relative to the workspace.` };
+          }
+        }
+
+        const preferCodespace = args.preferCodespace === true;
+        if (
+          !ctx.isBridgeExec &&
+          process.env.CODESPACES !== 'true' &&
+          (preferCodespace || getAvailableRamMb() < 700) &&
+          ctx.ghToken
+        ) {
+          const remoteRes = await dispatchToolToCodespace('ffmpeg_cli', args, ctx);
+          if (remoteRes) return remoteRes;
+        }
+
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        await fs.promises.mkdir(workspaceDir, { recursive: true });
+        const bin = strArg('tool').toLowerCase() === 'ffprobe' ? 'ffprobe' : resolveFfmpegBin();
+        const out = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+          const cp = spawn(bin, rawArgs, {
+            cwd: workspaceDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '', stderr = '';
+          const t = setTimeout(() => cp.kill('SIGKILL'), 90000);
+          cp.stdout.on('data', (d) => { if (stdout.length < 24000) stdout += d.toString(); });
+          cp.stderr.on('data', (d) => { if (stderr.length < 24000) stderr += d.toString(); });
+          cp.on('close', (c) => { clearTimeout(t); resolve({ stdout, stderr, exitCode: c ?? 0 }); });
+          cp.on('error', (e) => { clearTimeout(t); resolve({ stdout: '', stderr: e.message, exitCode: 1 }); });
+        });
+        return {
+          ok: out.exitCode === 0,
+          tool: bin,
+          exitCode: out.exitCode,
+          stdout: out.stdout,
+          stderr: out.stderr.slice(-12000),
+        };
+      }
+
+      case 'pdf_inspect': {
+        const dbFileId = strArg('dbFileId');
+        const relFilePath = strArg('filePath');
+        if (!dbFileId && !relFilePath) {
+          return { error: 'Provide either dbFileId or filePath.' };
+        }
+        const startPage = typeof args.startPage === 'number' ? Math.max(1, Math.floor(args.startPage)) : 1;
+        const endPage =
+          typeof args.endPage === 'number'
+            ? Math.max(startPage, Math.min(startPage + 5, Math.floor(args.endPage)))
+            : startPage + 3;
+
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        await fs.promises.mkdir(workspaceDir, { recursive: true });
+
+        let localPdfPath: string | null = null;
+        if (dbFileId) {
+          const diskInfo = getStoredFileDiskPath(dbFileId);
+          if (diskInfo?.diskPath && fs.existsSync(diskInfo.diskPath)) {
+            localPdfPath = diskInfo.diskPath;
+          } else {
+            const binary = getStoredFileBinary(dbFileId);
+            if (!binary) return { error: `Stored PDF "${dbFileId}" not found in Folio DB.` };
+            const stagedRel = `.folio_inspect_${dbFileId}.pdf`;
+            localPdfPath = resolveWorkspaceFilePath(workspaceDir, stagedRel);
+            await fs.promises.writeFile(localPdfPath, binary.data);
+          }
+        } else {
+          localPdfPath = resolveWorkspaceFilePath(workspaceDir, relFilePath);
+          if (!fs.existsSync(localPdfPath)) {
+            return { error: `PDF not found: ${relFilePath}` };
+          }
+        }
+
+        const pdftoppmBin = getPdftoppmBinary();
+        if (!pdftoppmBin && !ctx.isBridgeExec && process.env.CODESPACES !== 'true' && ctx.ghToken) {
+          // Stage DB PDF into workspace briefly so Codespace bridge syncs it cleanly
+          if (dbFileId && localPdfPath) {
+            const stagedName = `.folio_pdf_${dbFileId}.pdf`;
+            const stagedDest = resolveWorkspaceFilePath(workspaceDir, stagedName);
+            if (localPdfPath !== stagedDest) {
+              await fs.promises.copyFile(localPdfPath, stagedDest).catch(() => {});
+            }
+            const remoteRes = await dispatchToolToCodespace(
+              'pdf_inspect',
+              { filePath: stagedName, startPage, endPage, workspaceId: wsId },
+              ctx
+            );
+            await fs.promises.unlink(stagedDest).catch(() => {});
+            if (remoteRes) return remoteRes;
+          } else {
+            const remoteRes = await dispatchToolToCodespace('pdf_inspect', args, ctx);
+            if (remoteRes) return remoteRes;
+          }
+        }
+
+        const inlineFrames: Array<{ label: string; mimeType: string; data: string }> = [];
+        let pageText = '';
+        if (pdftoppmBin) {
+          const tmpOut = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'folio-pdf-'));
+          try {
+            const prefix = path.join(tmpOut, 'page');
+            await runExecFileAsync(
+              pdftoppmBin,
+              ['-png', '-r', '130', '-f', String(startPage), '-l', String(endPage), localPdfPath, prefix],
+              45_000
+            );
+            const imgs = (await fs.promises.readdir(tmpOut)).filter((n) => n.endsWith('.png')).sort();
+            for (const imgName of imgs.slice(0, 6)) {
+              const b64 = (await fs.promises.readFile(path.join(tmpOut, imgName))).toString('base64');
+              inlineFrames.push({
+                label: `[PDF Rendered Page: ${imgName}]`,
+                mimeType: 'image/png',
+                data: b64,
+              });
+            }
+          } finally {
+            await fs.promises.rm(tmpOut, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+
+        if (hasPythonPackages()) {
+          try {
+            const pyText = await runExecFileAsync(
+              getPythonVenvBinary(),
+              [
+                '-c',
+                `import pypdf, sys; r=pypdf.PdfReader(sys.argv[1]); s=max(0,int(sys.argv[2])-1); e=min(len(r.pages),int(sys.argv[3])); print("\\n--- PAGE BREAK ---\\n".join(f"[Page {i+1}]\\n"+(r.pages[i].extract_text() or "") for i in range(s,e)))`,
+                localPdfPath,
+                String(startPage),
+                String(endPage),
+              ],
+              20_000
+            );
+            pageText = pyText.stdout.slice(0, 24000);
+          } catch {
+            // Optional text fallback
+          }
+        }
+
+        if (dbFileId && localPdfPath.includes(`.folio_inspect_${dbFileId}.pdf`)) {
+          await fs.promises.unlink(localPdfPath).catch(() => {});
+        }
+
+        if (inlineFrames.length === 0 && !pageText) {
+          return {
+            error:
+              'Neither Poppler (pdftoppm) nor pypdf is available locally and no Codespace bridge responded.',
+          };
+        }
+
+        return {
+          ok: true,
+          renderedPages: inlineFrames.length,
+          startPage,
+          endPage,
+          ...(pageText ? { extractedText: pageText } : {}),
+          ...(inlineFrames.length > 0 ? { _inlineFrames: inlineFrames } : {}),
+        };
+      }
+
+      case 'rust_build': {
+        const cargoBin = getCargoBinary();
+        if (!cargoBin) {
+          if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true' && ctx.ghToken) {
+            const remoteRes = await dispatchToolToCodespace('rust_build', args, ctx);
+            if (remoteRes) return remoteRes;
+          }
+          return {
+            error: 'Rust/Cargo is not installed in the local sandbox and no Codespace bridge responded.',
+          };
+        }
+
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        const projectRel = strArg('projectDir') || '.';
+        const fullProj = resolveWorkspaceFilePath(workspaceDir, projectRel);
+        const action = (strArg('action') || 'build').toLowerCase();
+        const release = args.release === true;
+
+        let bin = cargoBin;
+        let cmdArgs: string[];
+        if (action === 'wasm_pack') {
+          const wp = getWasmPackBinary();
+          if (!wp) return { error: 'wasm-pack binary not found in toolchain directory.' };
+          bin = wp;
+          cmdArgs = ['build', '--target', 'web', ...(release ? ['--release'] : ['--dev'])];
+        } else if (['check', 'build', 'run', 'test'].includes(action)) {
+          cmdArgs = [action, ...(release && action !== 'check' ? ['--release'] : [])];
+        } else {
+          return { error: `Unsupported rust_build action "${action}". Use check, build, run, test, or wasm_pack.` };
+        }
+
+        const out = await new Promise<{ stdout: string; stderr: string; exitCode: number }>((resolve) => {
+          const cp = spawn(bin, cmdArgs, {
+            cwd: fullProj,
+            env: getCodespaceToolchainEnv(),
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '', stderr = '';
+          const t = setTimeout(() => cp.kill('SIGKILL'), 90000);
+          cp.stdout.on('data', (d) => { if (stdout.length < 32000) stdout += d.toString(); });
+          cp.stderr.on('data', (d) => { if (stderr.length < 24000) stderr += d.toString(); });
+          cp.on('close', (c) => { clearTimeout(t); resolve({ stdout, stderr, exitCode: c ?? 0 }); });
+          cp.on('error', (e) => { clearTimeout(t); resolve({ stdout: '', stderr: e.message, exitCode: 1 }); });
+        });
+
+        return {
+          ok: out.exitCode === 0,
+          action,
+          projectDir: projectRel,
+          exitCode: out.exitCode,
+          stdout: out.stdout,
+          stderr: out.stderr,
+        };
+      }
+
+      case 'codespace_exec': {
+        const command = strArg('command');
+        if (!command) return { error: 'command parameter is required.' };
+        if (!ctx.isBridgeExec && process.env.CODESPACES !== 'true') {
+          if (!ctx.ghToken) {
+            return { error: 'GitHub authentication is required to dispatch commands to your Codespace.' };
+          }
+          const remoteRes = await dispatchToolToCodespace('codespace_exec', args, ctx);
+          if (remoteRes) return remoteRes;
+          return { error: 'No active Codespace compute bridge responded.' };
+        }
+
+        const wsId = sanitizeWorkspaceId(strArg('workspaceId') || ctx.activeWorkspaceId);
+        const workspaceDir = getWorkspaceDir(wsId);
+        await fs.promises.mkdir(workspaceDir, { recursive: true });
+        const timeoutMs =
+          typeof args.timeoutMs === 'number'
+            ? Math.min(120_000, Math.max(2000, args.timeoutMs))
+            : 60_000;
+
+        const out = await new Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }>(
+          (resolve) => {
+            const cp = spawn('bash', ['-lc', command], {
+              cwd: workspaceDir,
+              env: getCodespaceToolchainEnv({ HOME: workspaceDir, TMPDIR: os.tmpdir() }),
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            let stdout = '', stderr = '';
+            let timedOut = false;
+            const t = setTimeout(() => {
+              timedOut = true;
+              cp.kill('SIGKILL');
+            }, timeoutMs);
+            cp.stdout.on('data', (d) => { if (stdout.length < 32000) stdout += d.toString(); });
+            cp.stderr.on('data', (d) => { if (stderr.length < 16000) stderr += d.toString(); });
+            cp.on('close', (c) => { clearTimeout(t); resolve({ stdout, stderr, exitCode: c ?? 0, timedOut }); });
+            cp.on('error', (e) => { clearTimeout(t); resolve({ stdout: '', stderr: e.message, exitCode: 1, timedOut }); });
+          }
+        );
+
+        const scanned = await scanWorkspaceFiles(workspaceDir).catch(() => ({ files: [] }));
+        return {
+          ok: out.exitCode === 0 && !out.timedOut,
+          host: detectRuntimeHost(),
+          workspaceId: wsId,
+          exitCode: out.exitCode,
+          timedOut: out.timedOut,
+          stdout: out.stdout,
+          stderr: out.stderr,
+          files: scanned.files.map((f) => f.path).slice(0, 40),
+        };
+      }
+
       default:
         return { error: `Unknown tool "${name}".` };
     }
@@ -11003,6 +11871,20 @@ app.get('/api/toolchains/status', async (_req: Request, res: Response) => {
         localSandboxReady: true,
       },
       ghCli: { available: Boolean(gh), path: gh },
+      pythonStack: {
+        available: hasPythonPackages(),
+        path: getPythonVenvBinary(),
+        packages: ['numpy', 'pillow', 'scipy', 'matplotlib', 'trimesh', 'opencv-python-headless', 'pypdf'],
+      },
+      playwright: {
+        available: hasPlaywrightInstalled(),
+        browsersPath: '/opt/folio-toolchains/ms-playwright',
+      },
+      rust: { available: Boolean(getCargoBinary()), path: getCargoBinary(), wasmPack: Boolean(getWasmPackBinary()) },
+      poppler: { available: Boolean(getPdftoppmBinary()), path: getPdftoppmBinary() },
+      pandoc: { available: Boolean(getPandocBinary()), path: getPandocBinary() },
+      imageMagick: { available: Boolean(getImageMagickBinary()), path: getImageMagickBinary() },
+      androidSdk: { available: Boolean(getAndroidSdkDir()), path: getAndroidSdkDir(), gradle: Boolean(getGradleBinary()) },
     },
     exportPresetsSupported: ['Linux/X11', 'Windows Desktop', 'macOS', 'Web', 'Android', 'iOS'],
   });
@@ -11456,6 +12338,11 @@ function startCodespaceBridgeServer() {
         godot: Boolean(getGodotBinary()),
         cmake: Boolean(getCmakeBinary()),
         kotlin: Boolean(getKotlinBinary()),
+        pythonStack: hasPythonPackages(),
+        playwright: hasPlaywrightInstalled(),
+        rust: Boolean(getCargoBinary()),
+        poppler: Boolean(getPdftoppmBinary()),
+        androidSdk: Boolean(getAndroidSdkDir()),
       },
     });
   });
