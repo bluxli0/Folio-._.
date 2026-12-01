@@ -131,6 +131,8 @@ export interface ChatAttachment {
   truncatedForContext?: boolean;
   source?: 'upload' | 'stock' | 'link' | 'generated' | 'studio';
   linkUrl?: string;
+  videoDurationSec?: number;
+  videoFrameCount?: number;
 }
 
 export interface ChatImageResult {

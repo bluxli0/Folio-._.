@@ -78,6 +78,19 @@ function getDb(): DatabaseSync {
       role UNINDEXED,
       content
     );
+
+    CREATE TABLE IF NOT EXISTS stored_file_frames (
+      file_id TEXT NOT NULL,
+      frame_index INTEGER NOT NULL,
+      timestamp_sec REAL NOT NULL,
+      timestamp_label TEXT NOT NULL,
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0,
+      mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+      frame_data BLOB NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (file_id, frame_index)
+    );
   `);
   dbInstance = db;
   return db;
@@ -626,4 +639,104 @@ export function getThreadArchiveStats(threadId: string): { archivedTurns: number
     archivedTurns: Number(row?.cnt ?? 0),
     archivedTokens: Number(row?.toks ?? 0),
   };
+}
+
+export interface StoredVideoFrameRecord {
+  fileId: string;
+  frameIndex: number;
+  timestampSec: number;
+  timestampLabel: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  frameData: Buffer;
+}
+
+export function saveStoredVideoFrames(
+  fileId: string,
+  frames: Array<{
+    frameIndex: number;
+    timestampSec: number;
+    timestampLabel: string;
+    width: number;
+    height: number;
+    mimeType?: string;
+    frameData: Buffer;
+  }>
+): void {
+  const db = getDb();
+  const cleanId = sanitizeSafeId(fileId, 'file');
+  const now = Date.now();
+  db.prepare(`DELETE FROM stored_file_frames WHERE file_id = ?`).run(cleanId);
+  const ins = db.prepare(
+    `INSERT INTO stored_file_frames
+      (file_id, frame_index, timestamp_sec, timestamp_label, width, height, mime_type, frame_data, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const f of frames) {
+    ins.run(
+      cleanId,
+      f.frameIndex,
+      f.timestampSec,
+      f.timestampLabel,
+      f.width,
+      f.height,
+      f.mimeType || 'image/jpeg',
+      new Uint8Array(f.frameData),
+      now
+    );
+  }
+}
+
+export function getStoredVideoFrames(fileId: string): StoredVideoFrameRecord[] {
+  const db = getDb();
+  const cleanId = sanitizeSafeId(fileId, 'file');
+  const rows = db
+    .prepare(
+      `SELECT file_id, frame_index, timestamp_sec, timestamp_label, width, height, mime_type, frame_data
+       FROM stored_file_frames WHERE file_id = ? ORDER BY frame_index ASC`
+    )
+    .all(cleanId) as Array<Record<string, unknown>>;
+  return rows
+    .filter((r) => r.frame_data instanceof Uint8Array)
+    .map((r) => ({
+      fileId: String(r.file_id),
+      frameIndex: Number(r.frame_index),
+      timestampSec: Number(r.timestamp_sec),
+      timestampLabel: String(r.timestamp_label),
+      width: Number(r.width || 0),
+      height: Number(r.height || 0),
+      mimeType: String(r.mime_type || 'image/jpeg'),
+      frameData: Buffer.from(r.frame_data as Uint8Array),
+    }));
+}
+
+export function getStoredVideoFrame(fileId: string, frameIndex: number): StoredVideoFrameRecord | null {
+  const db = getDb();
+  const cleanId = sanitizeSafeId(fileId, 'file');
+  const row = db
+    .prepare(
+      `SELECT file_id, frame_index, timestamp_sec, timestamp_label, width, height, mime_type, frame_data
+       FROM stored_file_frames WHERE file_id = ? AND frame_index = ? LIMIT 1`
+    )
+    .get(cleanId, Math.floor(frameIndex)) as Record<string, unknown> | undefined;
+  if (!row || !(row.frame_data instanceof Uint8Array)) return null;
+  return {
+    fileId: String(row.file_id),
+    frameIndex: Number(row.frame_index),
+    timestampSec: Number(row.timestamp_sec),
+    timestampLabel: String(row.timestamp_label),
+    width: Number(row.width || 0),
+    height: Number(row.height || 0),
+    mimeType: String(row.mime_type || 'image/jpeg'),
+    frameData: Buffer.from(row.frame_data as Uint8Array),
+  };
+}
+
+export function getStoredFileDiskPath(fileId: string): { meta: StoredFileMetadata; diskPath: string } | null {
+  const meta = getStoredFileMeta(fileId);
+  if (!meta) return null;
+  const diskPath = resolveDiskFile(meta.workspaceId, meta.workspacePath);
+  if (!diskPath) return null;
+  return { meta, diskPath };
 }

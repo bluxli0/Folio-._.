@@ -44,9 +44,14 @@ interface ComposerProps {
 }
 
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
+const CHUNK_UPLOAD_BYTES = 4 * 1024 * 1024;
 const INLINE_TEXT_BUDGET_CHARS = 48_000;
 const INLINE_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const CUSTOM_PRESETS_KEY = 'folio-custom-presets-v1';
+
+const VIDEO_EXTENSIONS = new Set([
+  'mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', '3gp', 'mpeg', 'mpg',
+]);
 
 const TEXT_EXTENSIONS = new Set([
   'txt', 'md', 'markdown', 'json', 'jsonc', 'bbmodel', 'csv', 'tsv',
@@ -138,12 +143,105 @@ function syncFileMetadataToFirestore(file: DbStoredFileMeta) {
   }).catch(() => {});
 }
 
+interface DbUploadVideoInfo {
+  durationSec: number;
+  width: number;
+  height: number;
+  frameCount: number;
+}
+
+interface DbUploadResult {
+  file: DbStoredFileMeta | null;
+  videoInfo?: DbUploadVideoInfo;
+  error?: string;
+}
+
+async function uploadFileChunkedToFolioDb(
+  file: File,
+  wsId: string,
+  threadId: string,
+  isText: boolean,
+  onProgress?: (label: string) => void
+): Promise<DbUploadResult> {
+  const uploadId = crypto.randomUUID().replace(/-/g, '').slice(0, 24);
+  const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_UPLOAD_BYTES));
+  const mime = file.type || 'application/octet-stream';
+
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const start = idx * CHUNK_UPLOAD_BYTES;
+    const end = Math.min(file.size, start + CHUNK_UPLOAD_BYTES);
+    const slice = file.slice(start, end);
+    const isFinal = idx === totalChunks - 1;
+    onProgress?.(
+      isFinal && (file.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(file.name))
+        ? `Storing ${file.name} in SQLite DB & breaking into frames...`
+        : `Storing ${file.name} in SQLite DB (${idx + 1}/${totalChunks})...`
+    );
+
+    const url = `/api/db/files/upload-chunk?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${idx}&totalChunks=${totalChunks}&workspaceId=${encodeURIComponent(wsId)}&threadId=${encodeURIComponent(threadId)}&name=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(mime)}&isText=${isText ? '1' : '0'}`;
+
+    let lastErr = `HTTP error uploading chunk ${idx + 1}/${totalChunks}`;
+    let chunkOk = false;
+    let finalPayload: { file?: DbStoredFileMeta; videoInfo?: DbUploadVideoInfo; error?: string } | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        });
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => null) as { error?: string } | null;
+          lastErr = errJson?.error || `Server returned ${res.status} on chunk ${idx + 1}/${totalChunks}`;
+          continue;
+        }
+        finalPayload = (await res.json()) as {
+          file?: DbStoredFileMeta;
+          videoInfo?: DbUploadVideoInfo;
+          error?: string;
+        };
+        chunkOk = true;
+        break;
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : 'Network error during chunked upload';
+      }
+    }
+
+    if (!chunkOk) {
+      return { file: null, error: lastErr };
+    }
+
+    if (isFinal && finalPayload?.file) {
+      syncFileMetadataToFirestore(finalPayload.file);
+      return {
+        file: finalPayload.file,
+        videoInfo: finalPayload.videoInfo,
+      };
+    }
+  }
+
+  return { file: null, error: 'Upload finished without database metadata.' };
+}
+
 async function uploadFileToFolioDb(
   file: File,
   threadId: string,
-  isText: boolean
-): Promise<DbStoredFileMeta | null> {
+  isText: boolean,
+  onProgress?: (label: string) => void
+): Promise<DbUploadResult> {
   const wsId = getActiveWorkspaceId();
+
+  if (file.size > CHUNK_UPLOAD_BYTES) {
+    return uploadFileChunkedToFolioDb(file, wsId, threadId, isText, onProgress);
+  }
+
+  onProgress?.(
+    file.type.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(file.name)
+      ? `Storing ${file.name} in SQLite DB & breaking into frames...`
+      : `Storing ${file.name} in SQLite DB...`
+  );
+
   try {
     const res = await fetch(
       `/api/db/files/upload?workspaceId=${encodeURIComponent(wsId)}&threadId=${encodeURIComponent(threadId)}&name=${encodeURIComponent(file.name)}&mimeType=${encodeURIComponent(file.type || 'application/octet-stream')}&isText=${isText ? '1' : '0'}`,
@@ -153,15 +251,18 @@ async function uploadFileToFolioDb(
         body: file,
       }
     );
-    if (!res.ok) return null;
-    const data = (await res.json()) as { file?: DbStoredFileMeta };
+    if (!res.ok) {
+      // Fallback to chunked route if direct upload hits proxy restriction
+      return uploadFileChunkedToFolioDb(file, wsId, threadId, isText, onProgress);
+    }
+    const data = (await res.json()) as { file?: DbStoredFileMeta; videoInfo?: DbUploadVideoInfo };
     if (data.file) {
       syncFileMetadataToFirestore(data.file);
-      return data.file;
+      return { file: data.file, videoInfo: data.videoInfo };
     }
-    return null;
+    return { file: null, error: 'Missing stored file record from server.' };
   } catch {
-    return null;
+    return uploadFileChunkedToFolioDb(file, wsId, threadId, isText, onProgress);
   }
 }
 
@@ -231,6 +332,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [text, setText] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [formatBarOpen, setFormatBarOpen] = useState(false);
   const [activeUnicodeStyle, setActiveUnicodeStyle] = useState<UnicodeStyleKind>('normal');
@@ -326,72 +428,167 @@ export const Composer: React.FC<ComposerProps> = ({
     setAttachmentError(null);
     const added: ChatAttachment[] = [];
 
-    for (const file of Array.from(fileList)) {
-      const ext = file.name.split('.').pop()?.toLowerCase() || '';
-      const isImage = file.type.startsWith('image/');
-      const isText =
-        file.type.startsWith('text/') ||
-        file.type === 'application/json' ||
-        TEXT_EXTENSIONS.has(ext);
+    try {
+      for (const file of Array.from(fileList)) {
+        const ext = file.name.split('.').pop()?.toLowerCase() || '';
+        const isImage = file.type.startsWith('image/');
+        const isVideo = file.type.startsWith('video/') || VIDEO_EXTENSIONS.has(ext);
+        const isText =
+          !isVideo &&
+          !isImage &&
+          (file.type.startsWith('text/') ||
+            file.type === 'application/json' ||
+            TEXT_EXTENSIONS.has(ext));
 
-      if (file.size > MAX_FILE_BYTES) {
-        setAttachmentError(`${file.name} exceeds the 200 MB per-file limit.`);
-        continue;
-      }
-
-      if (!isImage && !isText) {
-        const dbMeta = await uploadFileToFolioDb(file, activeThreadId, false);
-        if (!dbMeta) {
-          setAttachmentError(`Could not store binary file ${file.name} in Folio database.`);
+        if (file.size > MAX_FILE_BYTES) {
+          setAttachmentError(`${file.name} exceeds the 200 MB per-file limit.`);
           continue;
         }
-        added.push({
-          id: crypto.randomUUID(),
-          dbFileId: dbMeta.id,
-          sha256: dbMeta.sha256,
-          storage: 'folio-db',
-          name: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          size: file.size,
-          isText: true,
-          workspacePath: dbMeta.workspacePath,
-          tokenEstimate: Math.ceil(file.size / 4),
-          truncatedForContext: true,
-          source: 'upload',
-          textContent: `[File "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta.id}); use folio_db_read_file or workspace_read_file to inspect.]`,
-        });
-        continue;
-      }
 
-      try {
-        if (isImage) {
-          if (file.size > INLINE_IMAGE_MAX_BYTES) {
-            const dbMeta = await uploadFileToFolioDb(file, activeThreadId, false);
+        if (isVideo) {
+          const uploadRes = await uploadFileToFolioDb(file, activeThreadId, false, setUploadStatus);
+          if (!uploadRes.file) {
+            setAttachmentError(
+              `Could not store video ${file.name} in Folio database${uploadRes.error ? ` (${uploadRes.error})` : ''}.`
+            );
+            continue;
+          }
+          const dbMeta = uploadRes.file;
+          const vInfo = uploadRes.videoInfo;
+          added.push({
+            id: crypto.randomUUID(),
+            dbFileId: dbMeta.id,
+            sha256: dbMeta.sha256,
+            storage: 'folio-db',
+            name: file.name,
+            mimeType: dbMeta.mimeType || file.type || 'video/mp4',
+            size: file.size,
+            isText: false,
+            previewUrl: `/api/db/files/${encodeURIComponent(dbMeta.id)}/content`,
+            workspacePath: dbMeta.workspacePath,
+            tokenEstimate: (vInfo?.frameCount || 12) * 258,
+            videoDurationSec: vInfo?.durationSec,
+            videoFrameCount: vInfo?.frameCount,
+            source: 'upload',
+          });
+          continue;
+        }
+
+        if (!isImage && !isText) {
+          const uploadRes = await uploadFileToFolioDb(file, activeThreadId, false, setUploadStatus);
+          if (!uploadRes.file) {
+            setAttachmentError(
+              `Could not store binary file ${file.name} in Folio database${uploadRes.error ? ` (${uploadRes.error})` : ''}.`
+            );
+            continue;
+          }
+          const dbMeta = uploadRes.file;
+          added.push({
+            id: crypto.randomUUID(),
+            dbFileId: dbMeta.id,
+            sha256: dbMeta.sha256,
+            storage: 'folio-db',
+            name: file.name,
+            mimeType: dbMeta.mimeType || file.type || 'application/octet-stream',
+            size: file.size,
+            isText: true,
+            workspacePath: dbMeta.workspacePath,
+            tokenEstimate: Math.ceil(file.size / 4),
+            truncatedForContext: true,
+            source: 'upload',
+            textContent: `[File "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta.id}); use folio_db_read_file or workspace_read_file to inspect.]`,
+          });
+          continue;
+        }
+
+        try {
+          if (isImage) {
+            if (file.size > INLINE_IMAGE_MAX_BYTES) {
+              const uploadRes = await uploadFileToFolioDb(file, activeThreadId, false, setUploadStatus);
+              const dbMeta = uploadRes.file;
+              added.push({
+                id: crypto.randomUUID(),
+                dbFileId: dbMeta?.id,
+                sha256: dbMeta?.sha256,
+                storage: dbMeta ? 'folio-db' : 'workspace',
+                name: file.name,
+                mimeType: file.type,
+                size: file.size,
+                isText: true,
+                workspacePath: dbMeta?.workspacePath,
+                tokenEstimate: 1024,
+                truncatedForContext: true,
+                source: 'upload',
+                textContent: `[Large image "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta?.id || file.name}).]`,
+              });
+            } else {
+              const base64 = await readFileAsBase64(file);
+              const previewUrl = `data:${file.type};base64,${base64}`;
+              const dbMeta = await registerInlinePayloadInFolioDb({
+                threadId: activeThreadId,
+                name: file.name,
+                mimeType: file.type,
+                sizeBytes: file.size,
+                isText: false,
+                base64Data: base64,
+              });
+              added.push({
+                id: crypto.randomUUID(),
+                dbFileId: dbMeta?.id,
+                sha256: dbMeta?.sha256,
+                storage: dbMeta ? 'folio-db' : undefined,
+                name: file.name,
+                mimeType: file.type,
+                size: file.size,
+                isText: false,
+                data: base64,
+                previewUrl: dbMeta ? `/api/db/files/${encodeURIComponent(dbMeta.id)}/content` : previewUrl,
+                tokenEstimate: 258,
+                source: 'upload',
+              });
+            }
+          } else if (file.size > 180 * 1024) {
+            const uploadRes = await uploadFileToFolioDb(file, activeThreadId, true, setUploadStatus);
+            const dbMeta = uploadRes.file;
+            let excerptText = '';
+            let fullTokens = Math.ceil(file.size / 4);
+            if (file.size <= 16 * 1024 * 1024) {
+              const fullText = await file.text();
+              fullTokens = estimateTokens(fullText);
+              excerptText =
+                fullText.length > INLINE_TEXT_BUDGET_CHARS
+                  ? buildTokenBudgetedExcerpt(fullText, file.name, file.size)
+                  : fullText;
+            } else {
+              const headChunk = await file.slice(0, 32 * 1024).text();
+              const tailChunk = await file.slice(Math.max(0, file.size - 16 * 1024)).text();
+              excerptText = buildTokenBudgetedExcerpt(`${headChunk}\n${tailChunk}`, file.name, file.size);
+            }
+
             added.push({
               id: crypto.randomUUID(),
               dbFileId: dbMeta?.id,
               sha256: dbMeta?.sha256,
               storage: dbMeta ? 'folio-db' : 'workspace',
               name: file.name,
-              mimeType: file.type,
+              mimeType: file.type || 'text/plain',
               size: file.size,
               isText: true,
+              textContent: excerptText,
+              tokenEstimate: fullTokens,
               workspacePath: dbMeta?.workspacePath,
-              tokenEstimate: 1024,
               truncatedForContext: true,
               source: 'upload',
-              textContent: `[Large image "${file.name}" (${formatBytes(file.size)}) stored in Folio DB (${dbMeta?.id || file.name}).]`,
             });
           } else {
-            const base64 = await readFileAsBase64(file);
-            const previewUrl = `data:${file.type};base64,${base64}`;
+            const textContent = await file.text();
             const dbMeta = await registerInlinePayloadInFolioDb({
               threadId: activeThreadId,
               name: file.name,
-              mimeType: file.type,
+              mimeType: file.type || 'text/plain',
               sizeBytes: file.size,
-              isText: false,
-              base64Data: base64,
+              isText: true,
+              textContent,
             });
             added.push({
               id: crypto.randomUUID(),
@@ -399,79 +596,25 @@ export const Composer: React.FC<ComposerProps> = ({
               sha256: dbMeta?.sha256,
               storage: dbMeta ? 'folio-db' : undefined,
               name: file.name,
-              mimeType: file.type,
+              mimeType: file.type || 'text/plain',
               size: file.size,
-              isText: false,
-              data: base64,
-              previewUrl: dbMeta ? `/api/db/files/${encodeURIComponent(dbMeta.id)}/content` : previewUrl,
-              tokenEstimate: 258,
+              isText: true,
+              textContent,
+              tokenEstimate: estimateTokens(textContent),
+              workspacePath: dbMeta?.workspacePath,
               source: 'upload',
             });
           }
-        } else if (file.size > 180 * 1024) {
-          const dbMeta = await uploadFileToFolioDb(file, activeThreadId, true);
-          let excerptText = '';
-          let fullTokens = Math.ceil(file.size / 4);
-          if (file.size <= 16 * 1024 * 1024) {
-            const fullText = await file.text();
-            fullTokens = estimateTokens(fullText);
-            excerptText =
-              fullText.length > INLINE_TEXT_BUDGET_CHARS
-                ? buildTokenBudgetedExcerpt(fullText, file.name, file.size)
-                : fullText;
-          } else {
-            const headChunk = await file.slice(0, 32 * 1024).text();
-            const tailChunk = await file.slice(Math.max(0, file.size - 16 * 1024)).text();
-            excerptText = buildTokenBudgetedExcerpt(`${headChunk}\n${tailChunk}`, file.name, file.size);
-          }
-
-          added.push({
-            id: crypto.randomUUID(),
-            dbFileId: dbMeta?.id,
-            sha256: dbMeta?.sha256,
-            storage: dbMeta ? 'folio-db' : 'workspace',
-            name: file.name,
-            mimeType: file.type || 'text/plain',
-            size: file.size,
-            isText: true,
-            textContent: excerptText,
-            tokenEstimate: fullTokens,
-            workspacePath: dbMeta?.workspacePath,
-            truncatedForContext: true,
-            source: 'upload',
-          });
-        } else {
-          const textContent = await file.text();
-          const dbMeta = await registerInlinePayloadInFolioDb({
-            threadId: activeThreadId,
-            name: file.name,
-            mimeType: file.type || 'text/plain',
-            sizeBytes: file.size,
-            isText: true,
-            textContent,
-          });
-          added.push({
-            id: crypto.randomUUID(),
-            dbFileId: dbMeta?.id,
-            sha256: dbMeta?.sha256,
-            storage: dbMeta ? 'folio-db' : undefined,
-            name: file.name,
-            mimeType: file.type || 'text/plain',
-            size: file.size,
-            isText: true,
-            textContent,
-            tokenEstimate: estimateTokens(textContent),
-            workspacePath: dbMeta?.workspacePath,
-            source: 'upload',
-          });
+        } catch {
+          setAttachmentError(`Failed to read ${file.name}.`);
         }
-      } catch {
-        setAttachmentError(`Failed to read ${file.name}.`);
       }
-    }
 
-    if (added.length > 0) {
-      setAttachments((prev) => [...prev, ...added].slice(0, 6));
+      if (added.length > 0) {
+        setAttachments((prev) => [...prev, ...added].slice(0, 6));
+      }
+    } finally {
+      setUploadStatus(null);
     }
   };
 
@@ -588,6 +731,12 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     >
       <div className="max-w-3xl mx-auto relative">
+        {uploadStatus && (
+          <div className="mb-2 px-3.5 py-2 rounded-2xl border border-sky-200 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-950/40 text-xs text-sky-700 dark:text-sky-300 flex items-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span className="truncate">{uploadStatus}</span>
+          </div>
+        )}
         {attachmentError && (
           <div className="mb-2 px-3.5 py-2 rounded-2xl border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-2">
             <span>{attachmentError}</span>
@@ -849,44 +998,63 @@ export const Composer: React.FC<ComposerProps> = ({
         >
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 px-4 pt-3.5 pb-1">
-              {attachments.map((att) => (
-                <div
-                  key={att.id}
-                  className="relative group flex items-center gap-2 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#212121] px-2.5 py-1.5 text-xs text-[#0d0d0d] dark:text-[#ececec]"
-                >
-                  {att.previewUrl ? (
-                    <img
-                      src={att.previewUrl}
-                      alt={att.name}
-                      referrerPolicy="no-referrer"
-                      className="w-8 h-8 rounded-lg object-cover shrink-0"
-                    />
-                  ) : (
-                    <FileText className="w-4 h-4 text-neutral-400 shrink-0" />
-                  )}
-                  <div className="min-w-0 max-w-[175px]">
-                    <div className="truncate font-medium">{att.name}</div>
-                    <div className="text-[11px] text-neutral-400 tabular-nums truncate">
-                      {att.source === 'stock'
-                        ? 'Stock'
-                        : att.source === 'link'
-                        ? 'Link'
-                        : formatBytes(att.size)}
-                      {att.tokenEstimate ? ` · ${formatTokenEstimate(att.tokenEstimate)}` : ''}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setAttachments((prev) => prev.filter((item) => item.id !== att.id))
-                    }
-                    aria-label={`Remove ${att.name}`}
-                    className="p-1 rounded-md text-neutral-400 hover:text-[#0d0d0d] dark:hover:text-white transition-colors"
+              {attachments.map((att) => {
+                const isVideo =
+                  att.mimeType?.startsWith('video/') ||
+                  /\.(mp4|webm|mov|mkv|avi|m4v|3gp|mpeg|mpg)$/i.test(att.name);
+                return (
+                  <div
+                    key={att.id}
+                    className="relative group flex items-center gap-2 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#212121] px-2.5 py-1.5 text-xs text-[#0d0d0d] dark:text-[#ececec]"
                   >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
+                    {isVideo && att.previewUrl ? (
+                      <video
+                        src={att.previewUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        className="w-10 h-8 rounded-lg object-cover shrink-0 bg-black"
+                      />
+                    ) : isVideo ? (
+                      <Film className="w-4 h-4 text-sky-500 shrink-0" />
+                    ) : att.previewUrl ? (
+                      <img
+                        src={att.previewUrl}
+                        alt={att.name}
+                        referrerPolicy="no-referrer"
+                        className="w-8 h-8 rounded-lg object-cover shrink-0"
+                      />
+                    ) : (
+                      <FileText className="w-4 h-4 text-neutral-400 shrink-0" />
+                    )}
+                    <div className="min-w-0 max-w-[195px]">
+                      <div className="truncate font-medium">{att.name}</div>
+                      <div className="text-[11px] text-neutral-400 tabular-nums truncate">
+                        {att.source === 'stock'
+                          ? 'Stock'
+                          : att.source === 'link'
+                          ? 'Link'
+                          : formatBytes(att.size)}
+                        {isVideo && att.videoFrameCount
+                          ? ` · ${att.videoFrameCount} frames`
+                          : att.tokenEstimate
+                          ? ` · ${formatTokenEstimate(att.tokenEstimate)}`
+                          : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      aria-label={`Remove ${att.name}`}
+                      className="p-1 rounded-md text-neutral-400 hover:text-[#0d0d0d] dark:hover:text-white transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -998,7 +1166,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 ref={fileInputRef}
                 type="file"
                 multiple
-                accept="image/*,.txt,.md,.markdown,.json,.bbmodel,.csv,.tsv,.ts,.tsx,.js,.jsx,.py,.html,.css,.yaml,.yml,.toml,.ini,.env,.xml,.svg,.sql,.sh,.log,.diff,.patch,.tex,.obj,.gltf,.glb,.stl"
+                accept="image/*,video/*,audio/*,.mp4,.webm,.mov,.mkv,.avi,.m4v,.mp3,.wav,.ogg,.pdf,.zip,.txt,.md,.markdown,.json,.bbmodel,.csv,.tsv,.ts,.tsx,.js,.jsx,.py,.html,.css,.yaml,.yml,.toml,.ini,.env,.xml,.svg,.sql,.sh,.log,.diff,.patch,.tex,.obj,.gltf,.glb,.stl"
                 onChange={(e) => {
                   void processFiles(e.target.files);
                   e.target.value = '';

@@ -954,14 +954,45 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               const dbContentUrl = att.dbFileId
                 ? `/api/db/files/${encodeURIComponent(att.dbFileId)}/content`
                 : undefined;
-              const imgSrc = !att.isText ? att.previewUrl || dbContentUrl : undefined;
-              return imgSrc ? (
+              const isVideo =
+                att.mimeType?.startsWith('video/') ||
+                /\.(mp4|webm|mov|mkv|avi|m4v|3gp|mpeg|mpg)$/i.test(att.name);
+              const mediaSrc = !att.isText ? att.previewUrl || dbContentUrl : undefined;
+
+              if (isVideo && (mediaSrc || dbContentUrl)) {
+                return (
+                  <div
+                    key={att.id}
+                    className="overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2a2a2a] max-w-[320px]"
+                  >
+                    <video
+                      src={mediaSrc || dbContentUrl}
+                      controls
+                      preload="metadata"
+                      playsInline
+                      className={`max-h-52 w-full bg-black ${
+                        message.censored ? 'blur-lg' : ''
+                      }`}
+                    />
+                    <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                      <span className="truncate font-medium">{att.name}</span>
+                      {att.videoFrameCount ? (
+                        <span className="shrink-0 font-mono text-[10px] text-sky-600 dark:text-sky-400">
+                          {att.videoFrameCount} frames
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              }
+
+              return mediaSrc ? (
                 <div
                   key={att.id}
                   className="overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2f2f2f] max-w-[220px]"
                 >
                   <img
-                    src={imgSrc}
+                    src={mediaSrc}
                     alt={att.name}
                     referrerPolicy="no-referrer"
                     className={`max-h-44 w-auto object-cover ${

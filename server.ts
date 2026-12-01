@@ -35,11 +35,15 @@ import { FOLIO_DOCS_SECTIONS, searchFolioDocs } from './src/data/folioDocs';
 import {
   archiveThreadTurns,
   getStoredFileBinary,
+  getStoredFileDiskPath,
   getStoredFileMeta,
+  getStoredVideoFrame,
+  getStoredVideoFrames,
   getThreadArchiveStats,
   listStoredFiles,
   readArchivedTurnRange,
   readStoredFileSlice,
+  saveStoredVideoFrames,
   searchArchivedMemory,
   storeFileInDb,
 } from './server/folioDb';
@@ -1533,60 +1537,92 @@ async function runFolioChatPipeline(params: ChatPipelineParams): Promise<void> {
 
   const streamStartTime = Date.now();
   const ai = createGeminiClient();
-  const contents = budgetedMessages.map((msg) => {
-    const parts: Array<
-      | { text: string }
-      | { inlineData: { mimeType: string; data: string } }
-    > = [];
+  const contents = await Promise.all(
+    budgetedMessages.map(async (msg, msgIdx) => {
+      const parts: Array<
+        | { text: string }
+        | { inlineData: { mimeType: string; data: string } }
+      > = [];
 
-    if (msg.attachments && msg.attachments.length > 0) {
-      for (const att of msg.attachments) {
-        const dbTag = att.dbFileId ? `dbFileId=${att.dbFileId}` : '';
-        const wsTag = att.workspacePath ? `path=${att.workspacePath}` : '';
-        const refTags = [att.name, att.mimeType, dbTag, wsTag].filter(Boolean).join(' | ');
+      if (msg.attachments && msg.attachments.length > 0) {
+        const isRecentTurn = msgIdx >= Math.max(0, budgetedMessages.length - 2);
+        for (const att of msg.attachments) {
+          const dbTag = att.dbFileId ? `dbFileId=${att.dbFileId}` : '';
+          const wsTag = att.workspacePath ? `path=${att.workspacePath}` : '';
+          const refTags = [att.name, att.mimeType, dbTag, wsTag].filter(Boolean).join(' | ');
+          const isVideo = isVideoFileNameOrMime(att.name, att.mimeType);
 
-        if (att.isText && att.textContent !== undefined) {
-          const alreadyTagged =
-            att.textContent.startsWith('[Large file ') ||
-            att.textContent.startsWith('[Asset file ') ||
-            att.textContent.startsWith('[Stock reference ') ||
-            att.textContent.startsWith('[Reference link ');
-          parts.push({
-            text: alreadyTagged ? att.textContent : `[${refTags}]\n\`\`\`\n${att.textContent}\n\`\`\``,
-          });
-        } else if (att.data && att.mimeType) {
-          if (att.dbFileId || att.workspacePath) {
-            parts.push({ text: `[${refTags}]` });
+          if (isVideo && att.dbFileId) {
+            try {
+              const extracted = await extractVideoFramesFromStoredFile(att.dbFileId);
+              if (extracted.frames.length > 0) {
+                const maxPerTurn = isRecentTurn ? extracted.frames.length : Math.min(4, extracted.frames.length);
+                const stride = Math.max(1, Math.floor(extracted.frames.length / maxPerTurn));
+                const chosen = extracted.frames.filter((_, idx) => idx % stride === 0).slice(0, maxPerTurn);
+                const durLabel = extracted.durationSec > 0 ? `${extracted.durationSec.toFixed(1)}s` : 'unknown duration';
+                const dimsLabel = extracted.width && extracted.height ? `, ${extracted.width}x${extracted.height}` : '';
+                parts.push({
+                  text: `[Video "${att.name}" stored in Folio SQLite DB (${dbTag}, ${durLabel}${dimsLabel}) — broken into ${chosen.length} chronological frames (out of ${extracted.frames.length} extracted frames). Call folio_db_inspect_video(fileId="${att.dbFileId}", startSec, endSec) to zoom into any specific time range at higher frame rate.]`,
+                });
+                for (const frame of chosen) {
+                  parts.push({ text: `[Video Frame ${frame.frameIndex + 1}/${extracted.frames.length} @ ${frame.timestampLabel}]` });
+                  parts.push({
+                    inlineData: {
+                      mimeType: frame.mimeType || 'image/jpeg',
+                      data: frame.frameData.toString('base64'),
+                    },
+                  });
+                }
+                continue;
+              }
+            } catch {
+              // Fall through to standard DB reference if frame extraction failed
+            }
           }
-          parts.push({
-            inlineData: {
-              mimeType: att.mimeType,
-              data: att.data,
-            },
-          });
-        } else if (att.dbFileId) {
-          parts.push({
-            text: `[File in Folio DB: ${refTags} — call folio_db_read_file(fileId="${att.dbFileId}") to inspect]`,
-          });
-        } else if (att.workspacePath) {
-          parts.push({
-            text: `[File in workspace: ${refTags} — call workspace_read_file(path="${att.workspacePath}") to inspect]`,
-          });
+
+          if (att.isText && att.textContent !== undefined) {
+            const alreadyTagged =
+              att.textContent.startsWith('[Large file ') ||
+              att.textContent.startsWith('[Asset file ') ||
+              att.textContent.startsWith('[Stock reference ') ||
+              att.textContent.startsWith('[Reference link ');
+            parts.push({
+              text: alreadyTagged ? att.textContent : `[${refTags}]\n\`\`\`\n${att.textContent}\n\`\`\``,
+            });
+          } else if (att.data && att.mimeType) {
+            if (att.dbFileId || att.workspacePath) {
+              parts.push({ text: `[${refTags}]` });
+            }
+            parts.push({
+              inlineData: {
+                mimeType: att.mimeType,
+                data: att.data,
+              },
+            });
+          } else if (att.dbFileId) {
+            parts.push({
+              text: `[File in Folio DB: ${refTags} — call ${isVideo ? `folio_db_inspect_video(fileId="${att.dbFileId}")` : `folio_db_read_file(fileId="${att.dbFileId}")`} to inspect]`,
+            });
+          } else if (att.workspacePath) {
+            parts.push({
+              text: `[File in workspace: ${refTags} — call workspace_read_file(path="${att.workspacePath}") to inspect]`,
+            });
+          }
         }
       }
-    }
 
-    if (msg.text && msg.text.trim().length > 0) {
-      parts.push({ text: msg.text });
-    } else if (parts.length === 0) {
-      parts.push({ text: '' });
-    }
+      if (msg.text && msg.text.trim().length > 0) {
+        parts.push({ text: msg.text });
+      } else if (parts.length === 0) {
+        parts.push({ text: '' });
+      }
 
-    return {
-      role: msg.role,
-      parts,
-    };
-  });
+      return {
+        role: msg.role,
+        parts,
+      };
+    })
+  );
 
   const STOP_MOTION_CAPABILITY_GUIDE = `
 STUDIO-GRADE STOP MOTION v3 (\`\`\`stopmotion — \`"format": "stopmotion/v3"\`):
@@ -2270,6 +2306,7 @@ Write your substantive response strictly as clean, executable, well-commented co
               }));
 
         const functionResponseParts: Part[] = [];
+        const extraToolVisionParts: Part[] = [];
         for (const call of pendingCalls) {
           emitMetaOnce();
           const callId = call.id || crypto.randomUUID();
@@ -2290,7 +2327,7 @@ Write your substantive response strictly as clean, executable, well-commented co
 
           const toolStartedAt = Date.now();
           const customDef = customToolMap.get(call.name);
-          const toolResult = customDef
+          const rawToolResult = customDef
             ? executeCustomToolVm(customDef, callArgs)
             : await executeChatToolCall(call.name, callArgs, {
                 ghToken,
@@ -2298,6 +2335,22 @@ Write your substantive response strictly as clean, executable, well-commented co
                 threadId,
               });
           const toolDurationMs = Date.now() - toolStartedAt;
+
+          const toolResult = { ...rawToolResult };
+          const inlineFrames = Array.isArray((toolResult as { _inlineFrames?: unknown })._inlineFrames)
+            ? ((toolResult as { _inlineFrames?: Array<{ label: string; data: string }> })._inlineFrames || [])
+            : [];
+          if ('_inlineFrames' in toolResult) {
+            delete (toolResult as { _inlineFrames?: unknown })._inlineFrames;
+          }
+          for (const fr of inlineFrames) {
+            if (fr?.data) {
+              extraToolVisionParts.push({ text: fr.label });
+              extraToolVisionParts.push({
+                inlineData: { mimeType: 'image/jpeg', data: fr.data },
+              });
+            }
+          }
 
           onEvent({
             type: 'tool_result',
@@ -2318,7 +2371,7 @@ Write your substantive response strictly as clean, executable, well-commented co
         }
 
         conversationContents.push({ role: 'model', parts: modelTurnParts });
-        conversationContents.push({ role: 'user', parts: functionResponseParts });
+        conversationContents.push({ role: 'user', parts: [...functionResponseParts, ...extraToolVisionParts] });
       } catch (roundErr) {
         if (timedOut) {
           throw new Error(`Model ${cfg.model} timed out before responding.`);
@@ -4283,7 +4336,8 @@ async function scanWorkspaceFiles(workspaceDir: string): Promise<{
         entry.name === '.git' ||
         entry.name === 'node_modules' ||
         entry.name === '__pycache__' ||
-        entry.name === '.folio-design-system.css'
+        entry.name === '.folio-design-system.css' ||
+        entry.name.startsWith('.staging-')
       ) {
         continue;
       }
@@ -4468,8 +4522,258 @@ app.delete('/api/workspace/:id/file', async (req: Request, res: Response) => {
 });
 
 // ---------------------------------------------------------------------------
-// Folio SQLite + FTS5 Database File Store & Overflow Thread Memory Endpoints
+// Folio SQLite + FTS5 Database File Store, Video Frame Breakdown & Streaming
 // ---------------------------------------------------------------------------
+function isVideoFileNameOrMime(name: string, mimeType?: string): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  if (mime.startsWith('video/')) return true;
+  return /\.(mp4|webm|mov|mkv|avi|m4v|3gp|mpeg|mpg)$/i.test(name || '');
+}
+
+function normalizeUploadedMimeType(name: string, rawMime?: string): string {
+  const trimmed = (rawMime || '').trim().toLowerCase();
+  if (trimmed && trimmed !== 'application/octet-stream') return trimmed;
+  const ext = path.extname(name || '').toLowerCase();
+  if (ext === '.mp4' || ext === '.m4v') return 'video/mp4';
+  if (ext === '.webm') return 'video/webm';
+  if (ext === '.mov') return 'video/quicktime';
+  if (ext === '.mkv') return 'video/x-matroska';
+  if (ext === '.avi') return 'video/x-msvideo';
+  if (ext === '.mp3') return 'audio/mpeg';
+  if (ext === '.wav') return 'audio/wav';
+  if (ext === '.ogg') return 'audio/ogg';
+  if (ext === '.pdf') return 'application/pdf';
+  return trimmed || 'application/octet-stream';
+}
+
+function safeWorkspaceIdOrDefault(raw?: string): string {
+  try {
+    return sanitizeWorkspaceId(raw || 'folio-sandbox-1');
+  } catch {
+    return 'folio-sandbox-1';
+  }
+}
+
+function formatVideoTimestamp(sec: number): string {
+  const safe = Math.max(0, sec);
+  const mins = Math.floor(safe / 60);
+  const rem = safe - mins * 60;
+  return `${String(mins).padStart(2, '0')}:${rem < 10 ? '0' : ''}${rem.toFixed(1)}`;
+}
+
+const inFlightVideoExtractions = new Map<string, Promise<{
+  durationSec: number;
+  width: number;
+  height: number;
+  frames: Array<{
+    frameIndex: number;
+    timestampSec: number;
+    timestampLabel: string;
+    width: number;
+    height: number;
+    mimeType: string;
+    frameData: Buffer;
+  }>;
+}>>();
+
+async function extractVideoFramesFromStoredFile(
+  fileId: string,
+  opts: { startSec?: number; endSec?: number; maxFrames?: number } = {}
+): Promise<{
+  durationSec: number;
+  width: number;
+  height: number;
+  frames: Array<{
+    frameIndex: number;
+    timestampSec: number;
+    timestampLabel: string;
+    width: number;
+    height: number;
+    mimeType: string;
+    frameData: Buffer;
+  }>;
+}> {
+  const isCustomRange =
+    typeof opts.startSec === 'number' ||
+    typeof opts.endSec === 'number' ||
+    typeof opts.maxFrames === 'number';
+
+  if (!isCustomRange) {
+    const cached = getStoredVideoFrames(fileId);
+    if (cached.length > 0) {
+      const lastTs = cached[cached.length - 1]?.timestampSec || 0;
+      return {
+        durationSec: lastTs,
+        width: cached[0]?.width || 0,
+        height: cached[0]?.height || 0,
+        frames: cached,
+      };
+    }
+    const pending = inFlightVideoExtractions.get(fileId);
+    if (pending) return pending;
+  }
+
+  const job = (async () => {
+    let tempDir: string | null = null;
+    try {
+      const diskInfo = getStoredFileDiskPath(fileId);
+      let videoPath = diskInfo?.diskPath || null;
+      if (!videoPath) {
+        const binary = getStoredFileBinary(fileId);
+        if (!binary) {
+          throw new Error(`Stored file "${fileId}" not found in Folio DB.`);
+        }
+        tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'folio-vid-'));
+        const ext = path.extname(binary.meta.name || '') || '.mp4';
+        videoPath = path.join(tempDir, `input${ext}`);
+        await fs.promises.writeFile(videoPath, binary.data);
+      }
+
+      if (!tempDir) {
+        tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'folio-vid-'));
+      }
+
+      let durationSec = 0;
+      let width = 0;
+      let height = 0;
+      try {
+        const probe = await runExecFileAsync(
+          'ffprobe',
+          [
+            '-v',
+            'error',
+            '-select_streams',
+            'v:0',
+            '-show_entries',
+            'stream=width,height,duration',
+            '-show_entries',
+            'format=duration',
+            '-of',
+            'json',
+            videoPath,
+          ],
+          15_000
+        );
+        const parsed = JSON.parse(probe.stdout) as {
+          streams?: Array<{ width?: number; height?: number; duration?: string }>;
+          format?: { duration?: string };
+        };
+        const stream0 = parsed.streams?.[0];
+        width = Number(stream0?.width || 0);
+        height = Number(stream0?.height || 0);
+        const rawDur = Number(stream0?.duration || parsed.format?.duration || 0);
+        if (Number.isFinite(rawDur) && rawDur > 0) durationSec = rawDur;
+      } catch {
+        // Proceed with single/fallback extraction if ffprobe fails on partial headers
+      }
+
+      const startSec = Math.max(0, Math.min(opts.startSec ?? 0, Math.max(0, durationSec - 0.1)));
+      const endSec =
+        typeof opts.endSec === 'number' && opts.endSec > startSec
+          ? Math.min(opts.endSec, durationSec > 0 ? durationSec : opts.endSec)
+          : durationSec > 0
+          ? durationSec
+          : 0;
+      const span = Math.max(0, endSec - startSec);
+
+      const defaultTargetCount =
+        span <= 0
+          ? 1
+          : span <= 12
+          ? Math.max(4, Math.min(12, Math.ceil(span)))
+          : span <= 60
+          ? 14
+          : 16;
+      const targetFrames = Math.max(1, Math.min(20, opts.maxFrames ?? defaultTargetCount));
+
+      const timestamps: number[] = [];
+      if (span <= 0.15 || targetFrames === 1) {
+        timestamps.push(startSec);
+      } else {
+        const usableEnd = startSec + span * 0.97;
+        for (let i = 0; i < targetFrames; i += 1) {
+          const t = startSec + ((usableEnd - startSec) * i) / Math.max(1, targetFrames - 1);
+          timestamps.push(Number(t.toFixed(2)));
+        }
+      }
+
+      const extracted: Array<{
+        frameIndex: number;
+        timestampSec: number;
+        timestampLabel: string;
+        width: number;
+        height: number;
+        mimeType: string;
+        frameData: Buffer;
+      }> = [];
+
+      for (let idx = 0; idx < timestamps.length; idx += 1) {
+        const ts = timestamps[idx];
+        const outPath = path.join(tempDir, `frame_${String(idx).padStart(3, '0')}.jpg`);
+        try {
+          await runExecFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-ss',
+              ts.toFixed(2),
+              '-i',
+              videoPath,
+              '-frames:v',
+              '1',
+              '-vf',
+              "scale='min(640,iw)':-2",
+              '-q:v',
+              '5',
+              outPath,
+            ],
+            20_000
+          );
+          if (fs.existsSync(outPath)) {
+            const buf = await fs.promises.readFile(outPath);
+            if (buf.length > 0) {
+              extracted.push({
+                frameIndex: idx,
+                timestampSec: ts,
+                timestampLabel: formatVideoTimestamp(ts),
+                width,
+                height,
+                mimeType: 'image/jpeg',
+                frameData: buf,
+              });
+            }
+          }
+        } catch {
+          // Skip individual unreadable seek point
+        }
+      }
+
+      if (extracted.length > 0 && !isCustomRange) {
+        saveStoredVideoFrames(fileId, extracted);
+      }
+
+      return {
+        durationSec,
+        width,
+        height,
+        frames: extracted,
+      };
+    } finally {
+      if (tempDir) {
+        await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      }
+      if (!isCustomRange) {
+        inFlightVideoExtractions.delete(fileId);
+      }
+    }
+  })();
+
+  if (!isCustomRange) {
+    inFlightVideoExtractions.set(fileId, job);
+  }
+  return job;
+}
+
 app.post('/api/db/files', async (req: Request, res: Response) => {
   try {
     const body = req.body as {
@@ -4488,19 +4792,35 @@ app.post('/api/db/files', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'name is required.' });
       return;
     }
+    const resolvedMime = normalizeUploadedMimeType(body.name, body.mimeType);
     const meta = storeFileInDb({
       id: body.id,
       threadId: body.threadId,
-      workspaceId: body.workspaceId,
+      workspaceId: safeWorkspaceIdOrDefault(body.workspaceId),
       workspacePath: body.workspacePath,
       name: body.name,
-      mimeType: body.mimeType || 'application/octet-stream',
+      mimeType: resolvedMime,
       sizeBytes: body.sizeBytes,
       isText: Boolean(body.isText),
       textContent: body.textContent,
       base64Data: body.base64Data,
     });
-    res.json({ ok: true, file: meta });
+
+    let videoInfo: { durationSec: number; width: number; height: number; frameCount: number } | undefined;
+    if (isVideoFileNameOrMime(meta.name, meta.mimeType)) {
+      try {
+        const extracted = await extractVideoFramesFromStoredFile(meta.id);
+        videoInfo = {
+          durationSec: extracted.durationSec,
+          width: extracted.width,
+          height: extracted.height,
+          frameCount: extracted.frames.length,
+        };
+      } catch {
+        // Non-fatal: still stored in DB
+      }
+    }
+    res.json({ ok: true, file: meta, ...(videoInfo ? { videoInfo } : {}) });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed storing file in Folio DB.' });
   }
@@ -4508,12 +4828,15 @@ app.post('/api/db/files', async (req: Request, res: Response) => {
 
 app.post('/api/db/files/upload', async (req: Request, res: Response) => {
   try {
-    const wsId = sanitizeWorkspaceId(
+    const wsId = safeWorkspaceIdOrDefault(
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'folio-sandbox-1'
     );
     const threadId = typeof req.query.threadId === 'string' ? req.query.threadId : 'global';
     const rawName = typeof req.query.name === 'string' ? req.query.name : 'upload.bin';
-    const mimeType = typeof req.query.mimeType === 'string' ? req.query.mimeType : 'application/octet-stream';
+    const mimeType = normalizeUploadedMimeType(
+      rawName,
+      typeof req.query.mimeType === 'string' ? req.query.mimeType : undefined
+    );
     const isText = req.query.isText === '1' || req.query.isText === 'true' || isProbablyTextFile(rawName);
     const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.bin';
     const relPath = `db-files/${Date.now()}-${safeName}`;
@@ -4576,12 +4899,135 @@ app.post('/api/db/files/upload', async (req: Request, res: Response) => {
       buffer: smallBuf,
     });
 
-    res.json({ ok: true, file: meta });
+    let videoInfo: { durationSec: number; width: number; height: number; frameCount: number } | undefined;
+    if (isVideoFileNameOrMime(meta.name, meta.mimeType)) {
+      try {
+        const extracted = await extractVideoFramesFromStoredFile(meta.id);
+        videoInfo = {
+          durationSec: extracted.durationSec,
+          width: extracted.width,
+          height: extracted.height,
+          frameCount: extracted.frames.length,
+        };
+      } catch {
+        // Non-fatal: still stored in DB
+      }
+    }
+
+    res.json({ ok: true, file: meta, ...(videoInfo ? { videoInfo } : {}) });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Unable to upload file to Folio DB.';
     res.status(msg.includes('200 MB') ? 413 : 400).json({ error: msg });
   }
 });
+
+app.post(
+  '/api/db/files/upload-chunk',
+  express.raw({ type: '*/*', limit: '12mb' }),
+  async (req: Request, res: Response) => {
+    try {
+      const uploadId = typeof req.query.uploadId === 'string' ? req.query.uploadId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+        res.status(400).json({ error: 'Invalid uploadId.' });
+        return;
+      }
+      const chunkIndex = Number(req.query.chunkIndex);
+      const totalChunks = Number(req.query.totalChunks);
+      if (
+        !Number.isInteger(chunkIndex) ||
+        !Number.isInteger(totalChunks) ||
+        chunkIndex < 0 ||
+        totalChunks < 1 ||
+        totalChunks > 128 ||
+        chunkIndex >= totalChunks
+      ) {
+        res.status(400).json({ error: 'Invalid chunkIndex or totalChunks.' });
+        return;
+      }
+
+      const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunkBuf.length === 0 && totalChunks > 1) {
+        res.status(400).json({ error: 'Empty chunk payload.' });
+        return;
+      }
+
+      const wsId = safeWorkspaceIdOrDefault(
+        typeof req.query.workspaceId === 'string' ? req.query.workspaceId : 'folio-sandbox-1'
+      );
+      const threadId = typeof req.query.threadId === 'string' ? req.query.threadId : 'global';
+      const rawName = typeof req.query.name === 'string' ? req.query.name : 'upload.bin';
+      const mimeType = normalizeUploadedMimeType(
+        rawName,
+        typeof req.query.mimeType === 'string' ? req.query.mimeType : undefined
+      );
+      const isText = req.query.isText === '1' || req.query.isText === 'true' || isProbablyTextFile(rawName);
+      const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'upload.bin';
+
+      const workspaceDir = getWorkspaceDir(wsId);
+      const stagingRel = `db-files/.staging-${uploadId}`;
+      const stagingPath = resolveWorkspaceFilePath(workspaceDir, stagingRel);
+      await fs.promises.mkdir(path.dirname(stagingPath), { recursive: true });
+
+      if (chunkIndex === 0) {
+        await fs.promises.writeFile(stagingPath, chunkBuf);
+      } else {
+        const existingStat = await fs.promises.stat(stagingPath).catch(() => null);
+        if (!existingStat) {
+          res.status(400).json({ error: 'Chunk staging session missing or expired.' });
+          return;
+        }
+        if (existingStat.size + chunkBuf.length > MAX_LARGE_UPLOAD_BYTES) {
+          await fs.promises.rm(stagingPath, { force: true }).catch(() => {});
+          res.status(413).json({ error: 'File exceeds 200 MB upload limit.' });
+          return;
+        }
+        await fs.promises.appendFile(stagingPath, chunkBuf);
+      }
+
+      if (chunkIndex < totalChunks - 1) {
+        res.json({ ok: true, chunkIndex, totalChunks, complete: false });
+        return;
+      }
+
+      const relPath = `db-files/${Date.now()}-${safeName}`;
+      const finalPath = resolveWorkspaceFilePath(workspaceDir, relPath);
+      await fs.promises.rename(stagingPath, finalPath);
+
+      const stat = await fs.promises.stat(finalPath);
+      const smallBuf = stat.size <= 8 * 1024 * 1024 ? await fs.promises.readFile(finalPath) : undefined;
+      const meta = storeFileInDb({
+        threadId,
+        workspaceId: wsId,
+        workspacePath: relPath,
+        name: rawName,
+        mimeType,
+        sizeBytes: stat.size,
+        isText,
+        buffer: smallBuf,
+      });
+
+      let videoInfo: { durationSec: number; width: number; height: number; frameCount: number } | undefined;
+      if (isVideoFileNameOrMime(meta.name, meta.mimeType)) {
+        try {
+          const extracted = await extractVideoFramesFromStoredFile(meta.id);
+          videoInfo = {
+            durationSec: extracted.durationSec,
+            width: extracted.width,
+            height: extracted.height,
+            frameCount: extracted.frames.length,
+          };
+        } catch {
+          // Non-fatal: video is already saved in DB + disk
+        }
+      }
+
+      res.json({ ok: true, complete: true, file: meta, ...(videoInfo ? { videoInfo } : {}) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to upload chunk to Folio DB.';
+      res.status(msg.includes('200 MB') ? 413 : 400).json({ error: msg });
+    }
+  }
+);
 
 app.get('/api/db/files', (req: Request, res: Response) => {
   const threadId = typeof req.query.threadId === 'string' ? req.query.threadId : undefined;
@@ -4596,6 +5042,58 @@ app.get('/api/db/files/:id', (req: Request, res: Response) => {
     return;
   }
   res.json({ ok: true, file: meta });
+});
+
+app.get('/api/db/files/:id/frames', async (req: Request, res: Response) => {
+  const fileId = String(req.params.id || '');
+  const meta = getStoredFileMeta(fileId);
+  if (!meta) {
+    res.status(404).json({ error: 'Stored file not found.' });
+    return;
+  }
+  if (!isVideoFileNameOrMime(meta.name, meta.mimeType)) {
+    res.status(400).json({ error: 'File is not a video.' });
+    return;
+  }
+  try {
+    const extracted = await extractVideoFramesFromStoredFile(fileId);
+    res.json({
+      ok: true,
+      fileId,
+      name: meta.name,
+      durationSec: extracted.durationSec,
+      width: extracted.width,
+      height: extracted.height,
+      frameCount: extracted.frames.length,
+      frames: extracted.frames.map((f) => ({
+        frameIndex: f.frameIndex,
+        timestampSec: f.timestampSec,
+        timestampLabel: f.timestampLabel,
+        width: f.width,
+        height: f.height,
+        url: `/api/db/files/${encodeURIComponent(fileId)}/frames/${f.frameIndex}`,
+      })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to extract video frames.' });
+  }
+});
+
+app.get('/api/db/files/:id/frames/:frameIndex', (req: Request, res: Response) => {
+  const fileId = String(req.params.id || '');
+  const frameIndex = Number(req.params.frameIndex);
+  if (!Number.isInteger(frameIndex) || frameIndex < 0) {
+    res.status(400).json({ error: 'Invalid frame index.' });
+    return;
+  }
+  const frame = getStoredVideoFrame(fileId, frameIndex);
+  if (!frame) {
+    res.status(404).json({ error: 'Video frame not found.' });
+    return;
+  }
+  res.setHeader('Content-Type', frame.mimeType || 'image/jpeg');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(frame.frameData);
 });
 
 app.get('/api/db/files/:id/content', (req: Request, res: Response) => {
@@ -4614,16 +5112,65 @@ app.get('/api/db/files/:id/content', (req: Request, res: Response) => {
     return;
   }
 
+  const diskInfo = getStoredFileDiskPath(fileId);
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+
+  if (diskInfo) {
+    const stat = fs.statSync(diskInfo.diskPath);
+    const total = stat.size;
+    const contentType = diskInfo.meta.mimeType || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${diskInfo.meta.name.replace(/["\\]/g, '_')}"`
+    );
+
+    if (rangeHeader && total > 0) {
+      const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+      if (match) {
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+        if (start >= 0 && start < total && start <= end) {
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+          res.setHeader('Content-Length', String(end - start + 1));
+          fs.createReadStream(diskInfo.diskPath, { start, end }).pipe(res);
+          return;
+        }
+      }
+    }
+    res.setHeader('Content-Length', String(total));
+    fs.createReadStream(diskInfo.diskPath).pipe(res);
+    return;
+  }
+
   const found = getStoredFileBinary(fileId);
   if (!found) {
     res.status(404).json({ error: 'Stored file not found.' });
     return;
   }
+  const total = found.data.length;
   res.setHeader('Content-Type', found.meta.mimeType || 'application/octet-stream');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader(
     'Content-Disposition',
     `inline; filename="${found.meta.name.replace(/["\\]/g, '_')}"`
   );
+  if (rangeHeader && total > 0) {
+    const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+    if (match) {
+      const start = Number(match[1]);
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (start >= 0 && start < total && start <= end) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        res.send(found.data.subarray(start, end + 1));
+        return;
+      }
+    }
+  }
   res.send(found.data);
 });
 
@@ -8288,6 +8835,33 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
         required: ['fileId'],
       },
     },
+    {
+      name: 'folio_db_inspect_video',
+      description:
+        'Break a video file stored in Folio\'s SQLite database into timestamped JPEG frames across a specified time range [startSec, endSec] so you can inspect motion or details frame-by-frame.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          fileId: {
+            type: Type.STRING,
+            description: 'Database file ID (dbFileId) of the uploaded video.',
+          },
+          startSec: {
+            type: Type.NUMBER,
+            description: 'Optional start timestamp in seconds (default 0).',
+          },
+          endSec: {
+            type: Type.NUMBER,
+            description: 'Optional end timestamp in seconds.',
+          },
+          maxFrames: {
+            type: Type.INTEGER,
+            description: 'Number of frames to extract across the window (1–16, default 10).',
+          },
+        },
+        required: ['fileId'],
+      },
+    },
   ];
 }
 
@@ -9081,6 +9655,46 @@ async function executeChatToolCall(
           nextOffset: res.nextOffset,
           hasMore: res.hasMore,
           ...(res.matches ? { matches: res.matches } : { content: res.content }),
+        };
+      }
+
+      case 'folio_db_inspect_video': {
+        const fileId = strArg('fileId');
+        if (!fileId) return { error: 'fileId is required.' };
+        const meta = getStoredFileMeta(fileId);
+        if (!meta) return { error: `Stored video "${fileId}" not found in Folio DB.` };
+        const startSec = typeof args.startSec === 'number' ? Math.max(0, args.startSec) : undefined;
+        const endSec = typeof args.endSec === 'number' ? Math.max(0, args.endSec) : undefined;
+        const maxFrames =
+          typeof args.maxFrames === 'number'
+            ? Math.max(1, Math.min(16, Math.floor(args.maxFrames)))
+            : 10;
+        const extracted = await extractVideoFramesFromStoredFile(fileId, {
+          startSec,
+          endSec,
+          maxFrames,
+        });
+        return {
+          ok: true,
+          file: {
+            id: meta.id,
+            name: meta.name,
+            mimeType: meta.mimeType,
+            sizeBytes: meta.sizeBytes,
+          },
+          durationSec: extracted.durationSec,
+          width: extracted.width,
+          height: extracted.height,
+          frameCount: extracted.frames.length,
+          frames: extracted.frames.map((f) => ({
+            frameIndex: f.frameIndex,
+            timestampSec: f.timestampSec,
+            timestampLabel: f.timestampLabel,
+          })),
+          _inlineFrames: extracted.frames.map((f) => ({
+            label: `[Inspected Frame ${f.frameIndex + 1}/${extracted.frames.length} @ ${f.timestampLabel}]`,
+            data: f.frameData.toString('base64'),
+          })),
         };
       }
 
