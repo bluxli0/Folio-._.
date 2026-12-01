@@ -127,22 +127,22 @@ export const MODEL_OPTIONS: ModelOption[] = [
   },
   // ── Gemma Open Models ──
   {
-    id: 'gemma-3-27b',
+    id: 'gemma-4-31b',
     group: 'Gemma Open Models',
-    name: 'Gemma 3 27B IT',
-    shortName: 'Gemma 27B',
-    description: 'Open-weights Gemma 3 27B Instruct for crisp instruction following & transparent reasoning',
-    apiModel: 'gemma-3-27b-it',
-    speedLabel: 'Gemma 27B',
+    name: 'Gemma 4 31B IT',
+    shortName: 'Gemma 31B',
+    description: 'Open-weights Gemma 4 31B Instruct for strong instruction following & transparent reasoning',
+    apiModel: 'gemma-4-31b-it',
+    speedLabel: 'Gemma 31B',
   },
   {
-    id: 'gemma-3-12b',
+    id: 'gemma-4-26b',
     group: 'Gemma Open Models',
-    name: 'Gemma 3 12B IT',
-    shortName: 'Gemma 12B',
-    description: 'Lightweight Gemma 3 12B Instruct for fast, low-overhead open-weights drafting',
-    apiModel: 'gemma-3-12b-it',
-    speedLabel: 'Gemma 12B',
+    name: 'Gemma 4 26B A4B IT',
+    shortName: 'Gemma 26B',
+    description: 'Fast sparse MoE Gemma 4 26B (4B active params) for rapid, low-overhead open-weights drafting',
+    apiModel: 'gemma-4-26b-a4b-it',
+    speedLabel: 'Gemma 26B',
   },
   // ── Local & Remote Hybrid ──
   {
@@ -182,8 +182,10 @@ export const THINKING_MODE_OPTIONS: Array<{
 ];
 
 export function getModelOption(id?: string, neoMode: 'llm' | 'rule' = 'llm'): ModelOption {
+  const normalizedId =
+    id === 'gemma-3-27b' ? 'gemma-4-31b' : id === 'gemma-3-12b' ? 'gemma-4-26b' : id;
   const opt =
-    MODEL_OPTIONS.find((m) => m.id === id) ||
+    MODEL_OPTIONS.find((m) => m.id === normalizedId) ||
     MODEL_OPTIONS.find((m) => m.id === 'flash-lite-3.1') ||
     MODEL_OPTIONS[1];
   if (opt.id === 'neo-4') {

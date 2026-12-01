@@ -18,6 +18,7 @@ import {
   Layers,
   ListTree,
   Lock,
+  MoreHorizontal,
   Paintbrush,
   PanelLeft,
   Shield,
@@ -147,6 +148,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [exportOpen, setExportOpen] = useState(false);
   const [headingsOpen, setHeadingsOpen] = useState(false);
   const [fontOpen, setFontOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [mobileHeadingsExpanded, setMobileHeadingsExpanded] = useState(false);
 
   const dropdownRef = useRef<HTMLDivElement>(null);
   const studiosDropdownRef = useRef<HTMLDivElement>(null);
@@ -155,6 +158,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const exportDropdownRef = useRef<HTMLDivElement>(null);
   const headingsDropdownRef = useRef<HTMLDivElement>(null);
   const fontDropdownRef = useRef<HTMLDivElement>(null);
+  const moreDropdownRef = useRef<HTMLDivElement>(null);
 
   const currentModel = getModelOption(modelId, neoMode);
   const anyStudioOpen =
@@ -162,9 +166,15 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const activeRetentionOption =
     RETENTION_OPTIONS.find((r) => r.id === retention) || RETENTION_OPTIONS[4];
   const triCandidates = MODEL_OPTIONS.filter((m) => !m.isImageOnly && m.id !== 'auto');
+  const hasSecondaryBadge =
+    isIncognito ||
+    retention !== 'permanent' ||
+    triModelConfig.enabled ||
+    enabledToolsCount > 0 ||
+    !areSafetyFiltersDefault(safetyFilters);
 
   useEffect(() => {
-    if (!menuOpen && !studiosOpen && !triOpen && !retentionOpen && !exportOpen && !headingsOpen && !fontOpen) return;
+    if (!menuOpen && !studiosOpen && !triOpen && !retentionOpen && !exportOpen && !headingsOpen && !fontOpen && !moreOpen) return;
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (menuOpen && dropdownRef.current && !dropdownRef.current.contains(target)) {
@@ -204,6 +214,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       if (fontOpen && fontDropdownRef.current && !fontDropdownRef.current.contains(target)) {
         setFontOpen(false);
       }
+      if (moreOpen && moreDropdownRef.current && !moreDropdownRef.current.contains(target)) {
+        setMoreOpen(false);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -214,6 +227,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         setExportOpen(false);
         setHeadingsOpen(false);
         setFontOpen(false);
+        setMoreOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -222,7 +236,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       document.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [menuOpen, studiosOpen, triOpen, retentionOpen, exportOpen, headingsOpen, fontOpen]);
+  }, [menuOpen, studiosOpen, triOpen, retentionOpen, exportOpen, headingsOpen, fontOpen, moreOpen]);
 
   const toggleTriModelSelection = (candidateId: ModelChoiceId) => {
     if (!onChangeTriModelConfig) return;
@@ -271,7 +285,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           <SquarePen className="w-5 h-5" />
         </button>
 
-        <div ref={dropdownRef} className="relative min-w-0 max-w-[140px] sm:max-w-[260px]">
+        <div ref={dropdownRef} className="relative min-w-[76px] flex-1 md:flex-initial max-w-[195px] sm:max-w-[260px]">
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
@@ -317,7 +331,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <div
               role="listbox"
               aria-label="Select model"
-              className="absolute left-0 top-full mt-1.5 w-[300px] sm:w-[345px] max-h-[75vh] overflow-y-auto chat-scroll rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#2f2f2f] shadow-xl p-1.5 z-40"
+              className="absolute left-0 top-full mt-1.5 w-[min(320px,calc(100vw-1rem))] sm:w-[345px] max-h-[75vh] overflow-y-auto chat-scroll rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#2f2f2f] shadow-xl p-1.5 z-40"
             >
               <div className="space-y-0.5">
                 {MODEL_OPTIONS.map((option, idx) => {
@@ -486,37 +500,37 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           )}
         </div>
 
-        {/* Version + Changelogs button */}
+        {/* Version + Changelogs button (desktop/tablet; moved to More menu on mobile) */}
         {onOpenChangelogs && (
           <button
             type="button"
             onClick={onOpenChangelogs}
             title="View Folio release changelogs"
             aria-label="Open Folio changelogs"
-            className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 transition-colors whitespace-nowrap shrink-0"
+            className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-semibold text-sky-600 dark:text-sky-400 hover:bg-sky-500/10 transition-colors whitespace-nowrap shrink-0"
           >
             <History className="w-3 h-3" />
             <span>{FOLIO_CURRENT_VERSION}</span>
           </button>
         )}
 
-        {/* Docs, CLI, SDK & RAM Health button */}
+        {/* Docs, CLI, SDK & RAM Health button (desktop/tablet; moved to More menu on mobile) */}
         {onOpenDocs && (
           <button
             type="button"
             onClick={() => onOpenDocs('docs')}
             title="Open Folio Documentation, CLI, TypeScript/Python SDK & RAM/Backups"
             aria-label="Open Folio Docs & SDK"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 transition-colors whitespace-nowrap shrink-0"
+            className="hidden md:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10 transition-colors whitespace-nowrap shrink-0"
           >
             <BookOpen className="w-3 h-3" />
-            <span className="hidden sm:inline">Docs &amp; SDK</span>
+            <span>Docs &amp; SDK</span>
           </button>
         )}
       </div>
 
-      {/* Right: Studios, Tri-Model, Retention, Privacy, Safety & Multi-Format Export */}
-      <div className="flex items-center gap-1.5 shrink-0">
+      {/* Right: Studios, Workbench, Secondary Tools (Overflow on Mobile) & Account */}
+      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
         {/* Compact Studios Dropdown for mobile, tablet, and split-panel viewports */}
         <div ref={studiosDropdownRef} className="relative xl:hidden">
           <button
@@ -714,9 +728,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </button>
         </div>
 
-        {/* Tri-Model Orchestrator Popover (OFF by default) */}
-        {onChangeTriModelConfig && (
-          <div ref={triDropdownRef} className="relative">
+        {/* Desktop-only Secondary Toolbar (collapsed into More menu on < md viewports) */}
+        <div className="hidden md:flex items-center gap-1.5 shrink-0">
+          {/* Tri-Model Orchestrator Popover (OFF by default) */}
+          {onChangeTriModelConfig && (
+            <div ref={triDropdownRef} className="relative">
             <button
               type="button"
               onClick={() => setTriOpen((v) => !v)}
@@ -1148,24 +1164,322 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           </div>
         )}
 
-        {/* Function Calling Environment Modal */}
-        {onOpenToolsModal && (
+            {onOpenToolsModal && (
+              <button
+                type="button"
+                onClick={onOpenToolsModal}
+                aria-label="Open Function Calling Environment"
+                title="Function Calling Environment & Custom Tools"
+                className="inline-flex items-center gap-1 min-h-[36px] px-2 py-1.5 rounded-xl border border-neutral-200 dark:border-white/10 text-xs font-medium text-[#0d0d0d] dark:text-[#ececec] hover:bg-[#f4f4f4] dark:hover:bg-[#2f2f2f] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Braces className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="hidden 2xl:inline">Functions</span>
+                {enabledToolsCount > 0 && (
+                  <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                    {enabledToolsCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+
+        {/* Mobile More Actions Overflow Menu (< md) */}
+        <div ref={moreDropdownRef} className="relative md:hidden shrink-0">
           <button
             type="button"
-            onClick={onOpenToolsModal}
-            aria-label="Open Function Calling Environment"
-            title="Function Calling Environment & Custom Tools"
-            className="inline-flex items-center gap-1 min-h-[36px] px-2 py-1.5 rounded-xl border border-neutral-200 dark:border-white/10 text-xs font-medium text-[#0d0d0d] dark:text-[#ececec] hover:bg-[#f4f4f4] dark:hover:bg-[#2f2f2f] transition-colors whitespace-nowrap shrink-0"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            aria-label="More workspace options"
+            title="More tools, Docs, Export & Privacy"
+            className={`relative inline-flex items-center justify-center min-h-[36px] w-9 rounded-xl border text-xs font-medium transition-colors duration-150 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400 ${
+              moreOpen
+                ? 'border-[#0d0d0d] dark:border-white bg-[#0d0d0d] dark:bg-white text-white dark:text-[#0d0d0d]'
+                : 'border-neutral-200 dark:border-white/10 text-[#0d0d0d] dark:text-[#ececec] hover:bg-[#f4f4f4] dark:hover:bg-[#2f2f2f]'
+            }`}
           >
-            <Braces className="w-3.5 h-3.5 text-emerald-500" />
-            <span className="hidden 2xl:inline">Functions</span>
-            {enabledToolsCount > 0 && (
-              <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
-                {enabledToolsCount}
-              </span>
+            <MoreHorizontal className="w-4 h-4" />
+            {hasSecondaryBadge && !moreOpen && (
+              <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-sky-500" />
             )}
           </button>
-        )}
+
+          {moreOpen && (
+            <div
+              role="menu"
+              aria-label="Workspace actions"
+              className="absolute right-0 top-full mt-1.5 w-[min(290px,calc(100vw-1rem))] max-h-[75vh] overflow-y-auto chat-scroll rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#2a2b30] shadow-2xl p-1.5 z-40 space-y-1"
+            >
+              {(onOpenDocs || onOpenChangelogs) && (
+                <div className="space-y-0.5">
+                  {onOpenDocs && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onOpenDocs('docs');
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 transition-colors"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <BookOpen className="w-4 h-4 shrink-0 text-emerald-500" />
+                        <span>Folio Docs, SDK &amp; RAM</span>
+                      </span>
+                    </button>
+                  )}
+                  {onOpenChangelogs && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onOpenChangelogs();
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 transition-colors"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <History className="w-4 h-4 shrink-0 text-sky-500" />
+                        <span>Changelogs</span>
+                      </span>
+                      <span className="text-[10px] font-mono opacity-80">{FOLIO_CURRENT_VERSION}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="border-t border-neutral-200/70 dark:border-white/10 pt-1 space-y-0.5">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenSessionPrivacy();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors"
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    {isIncognito ? (
+                      <EyeOff className="w-4 h-4 shrink-0 text-amber-500" />
+                    ) : (
+                      <Lock className="w-4 h-4 shrink-0 text-neutral-500 dark:text-neutral-400" />
+                    )}
+                    <span className="truncate">
+                      {isIncognito ? 'Incognito Session' : groupName ? `Folder: ${groupName}` : 'Privacy & Folders'}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenSafety();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Shield className="w-4 h-4 shrink-0 text-neutral-500 dark:text-neutral-400" />
+                    <span>Safety Filters</span>
+                  </span>
+                  {!areSafetyFiltersDefault(safetyFilters) && (
+                    <span className="text-[10px] font-mono text-neutral-500 dark:text-neutral-400">
+                      {getSafetySummaryLabel(safetyFilters)}
+                    </span>
+                  )}
+                </button>
+
+                {onOpenToolsModal && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onOpenToolsModal();
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Braces className="w-4 h-4 shrink-0 text-emerald-500" />
+                      <span>Functions &amp; Tools</span>
+                    </span>
+                    {enabledToolsCount > 0 && (
+                      <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                        {enabledToolsCount} active
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {onChangeTriModelConfig && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() =>
+                      onChangeTriModelConfig({
+                        ...triModelConfig,
+                        enabled: !triModelConfig.enabled,
+                      })
+                    }
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Users className="w-4 h-4 shrink-0 text-sky-500" />
+                      <span>Tri-Model Council ({triModelConfig.models.length})</span>
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${
+                        triModelConfig.enabled
+                          ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
+                          : 'bg-neutral-200/70 dark:bg-white/10 text-neutral-500 dark:text-neutral-400'
+                      }`}
+                    >
+                      {triModelConfig.enabled ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {(isIncognito || retention !== 'permanent') && onChangeRetention && (
+                <div className="border-t border-neutral-200/70 dark:border-white/10 pt-1.5 px-2 pb-1">
+                  <div className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <Clock className="w-3 h-3 text-amber-500" />
+                    <span>Retention: {activeRetentionOption.shortLabel}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {RETENTION_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          onChangeRetention(opt.id);
+                          setMoreOpen(false);
+                        }}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] text-left truncate transition-colors ${
+                          retention === opt.id
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold'
+                            : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {onChangeFontPreset && (
+                <div className="border-t border-neutral-200/70 dark:border-white/10 pt-1.5 px-2 pb-1">
+                  <div className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <Type className="w-3 h-3" />
+                    <span>Workspace Font</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {FONT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => onChangeFontPreset(preset.id)}
+                        style={{ fontFamily: preset.sansFamily }}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] text-left truncate transition-colors ${
+                          preset.id === fontPreset
+                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 font-semibold'
+                            : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {headings.length > 0 && onJumpToHeading && (
+                <div className="border-t border-neutral-200/70 dark:border-white/10 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setMobileHeadingsExpanded((v) => !v)}
+                    className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10 transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <ListTree className="w-4 h-4 shrink-0 text-sky-500" />
+                      <span>Headings Outline ({headings.length})</span>
+                    </span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 text-neutral-400 transition-transform ${
+                        mobileHeadingsExpanded ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                  {mobileHeadingsExpanded && (
+                    <div className="max-h-40 overflow-y-auto chat-scroll pl-2 pr-1 pb-1 space-y-0.5">
+                      {headings.map((h) => (
+                        <button
+                          key={h.id}
+                          type="button"
+                          onClick={() => {
+                            setMoreOpen(false);
+                            onJumpToHeading(h.anchorId);
+                          }}
+                          className="w-full flex items-center gap-2 py-1.5 px-2 rounded-lg text-[11px] text-left text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10"
+                        >
+                          <span className="font-mono text-sky-500 shrink-0">H{h.level}</span>
+                          <span className="truncate">{h.text}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {messageCount > 0 && (
+                <div className="border-t border-neutral-200/70 dark:border-white/10 pt-1.5 px-2 pb-1">
+                  <div className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5">
+                    <Download className="w-3 h-3" />
+                    <span>Export Chat</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onExportMarkdown();
+                      }}
+                      className="flex-1 px-2 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 text-[11px] font-medium text-center text-[#0d0d0d] dark:text-[#ececec] hover:bg-neutral-100 dark:hover:bg-white/10"
+                    >
+                      .md
+                    </button>
+                    {onExportJson && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onExportJson();
+                        }}
+                        className="flex-1 px-2 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 text-[11px] font-medium text-center text-sky-600 dark:text-sky-400 hover:bg-neutral-100 dark:hover:bg-white/10"
+                      >
+                        .json
+                      </button>
+                    )}
+                    {onExportXml && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMoreOpen(false);
+                          onExportXml();
+                        }}
+                        className="flex-1 px-2 py-1.5 rounded-lg border border-neutral-200 dark:border-white/10 text-[11px] font-medium text-center text-emerald-600 dark:text-emerald-400 hover:bg-neutral-100 dark:hover:bg-white/10"
+                      >
+                        .xml
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* Account Info / Sign In Button */}
         {onOpenAccount && (

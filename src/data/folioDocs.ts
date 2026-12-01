@@ -35,13 +35,13 @@ Key Principles for Model Accuracy:
     title: 'AI Models, Auto Router & Neo 4 Hybrid Engine',
     category: 'Models',
     summary:
-      'Grouped Gemini 4 Series, Gemini 3.8 Flash, Gemini Extended Live, Gemma 3 27B/12B, Auto Router, and Neo 4 LLM/Rule + Remote Bridge.',
+      'Grouped Gemini 4 Series, Gemini 3.8 Flash, Gemini Extended Live, Gemma 4 31B/26B, Auto Router, and Neo 4 LLM/Rule + Remote Bridge.',
     keywords: ['models', 'auto', 'gemini 4', 'hydrogen', 'neon', 'carbon', 'argon', 'flash 3.8', 'live extended', 'gemma', 'neo4', 'tiny llm', 'remote', 'fallback'],
     content: `Available Model Groups:
 - Smart Routing (\`auto\`): Intent-aware router that picks Flash Lite 3.1 for fast chat, Hydrogen 4 for 3D/math/creative scenes, and automatically routes around models in 503/429 cooldown.
 - Gemini 4 Series: \`flash-4\`, \`hydrogen-4-fast\`, \`hydrogen-4-balanced\`, \`hydrogen-4-deep\` (\`gemini-4-hydrogen\`), plus \`neon-4\` (\`gemini-4-neon\`), \`carbon-4\` (\`gemini-4-carbon\`), and \`argon-4\` (\`gemini-4-argon\`, Paid).
 - Gemini 3 Series & Live: \`flash-3.8\` (\`gemini-3.8-flash\`), \`flash-lite-3.1\` (\`gemini-3.1-flash-lite\`), \`omni-flash-1.2\` (\`gemini-omni-1.2-flash\`), and \`live-extended-3.8\` (\`gemini-3.8-live-extended-thinking\` via Live API with \`Behavior.NON_BLOCKING\` async tool calling).
-- Gemma Open Models: \`gemma-3-27b\` (\`gemma-3-27b-it\`) and \`gemma-3-12b\` (\`gemma-3-12b-it\`).
+- Gemma Open Models: \`gemma-4-31b\` (\`gemma-4-31b-it\`) and \`gemma-4-26b\` (\`gemma-4-26b-a4b-it\`).
 - Local & Remote Hybrid (\`neo-4\`): Switchable directly in the model dropdown between \`LLM\` mode ("When using LLM it's smarter" — runs local quantized Qwen2.5 1.5B/0.5B GGUFs via \`llama.cpp\` or offloads 0 MB local RAM to \`FOLIO_REMOTE_LLM_URL\`) and \`Rule AI\` mode ("When using rule-based Markov chains 🥀" — deterministic OSASCOMP + Markov + AST solver).
 - Image Synthesis (\`nano-banana-lite\`): Direct image generation (\`gemini-3.1-flash-lite-image\`).`,
   },

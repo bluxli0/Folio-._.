@@ -11,6 +11,8 @@ export type ModelChoiceId =
   | 'flash-lite-3.1'
   | 'omni-flash-1.2'
   | 'live-extended-3.8'
+  | 'gemma-4-31b'
+  | 'gemma-4-26b'
   | 'gemma-3-27b'
   | 'gemma-3-12b'
   | 'neo-4'

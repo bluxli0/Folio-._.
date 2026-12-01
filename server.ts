@@ -141,6 +141,8 @@ type ModelChoiceId =
   | 'flash-lite-3.1'
   | 'omni-flash-1.2'
   | 'live-extended-3.8'
+  | 'gemma-4-31b'
+  | 'gemma-4-26b'
   | 'gemma-3-27b'
   | 'gemma-3-12b'
   | 'neo-4'
@@ -407,16 +409,18 @@ function getModelConfig(
         model: 'gemini-3.8-live-extended-thinking',
         thinkingLevel: ThinkingLevel.MEDIUM,
       };
+    case 'gemma-4-31b':
     case 'gemma-3-27b':
       return {
-        id: 'gemma-3-27b',
-        model: 'gemma-3-27b-it',
+        id: 'gemma-4-31b',
+        model: 'gemma-4-31b-it',
         thinkingLevel: ThinkingLevel.LOW,
       };
+    case 'gemma-4-26b':
     case 'gemma-3-12b':
       return {
-        id: 'gemma-3-12b',
-        model: 'gemma-3-12b-it',
+        id: 'gemma-4-26b',
+        model: 'gemma-4-26b-a4b-it',
         thinkingLevel: ThinkingLevel.LOW,
       };
     case 'neo-4':
@@ -509,9 +513,9 @@ function getFallbackChain(primary: ResolvedModelConfig): ResolvedModelConfig[] {
     );
   } else if (primary.model.startsWith('gemma-')) {
     candidates.push(
-      ...(primary.model === 'gemma-3-27b-it'
-        ? [{ id: 'gemma-3-12b' as ModelChoiceId, model: 'gemma-3-12b-it', thinkingLevel: ThinkingLevel.LOW }]
-        : [{ id: 'gemma-3-27b' as ModelChoiceId, model: 'gemma-3-27b-it', thinkingLevel: ThinkingLevel.LOW }]),
+      ...(primary.model === 'gemma-4-31b-it'
+        ? [{ id: 'gemma-4-26b' as ModelChoiceId, model: 'gemma-4-26b-a4b-it', thinkingLevel: ThinkingLevel.LOW }]
+        : [{ id: 'gemma-4-31b' as ModelChoiceId, model: 'gemma-4-31b-it', thinkingLevel: ThinkingLevel.LOW }]),
       { id: 'flash-lite-3.1', model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
       { id: 'flash-4', model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW }
     );
@@ -2150,7 +2154,7 @@ Write your substantive response strictly as clean, executable, well-commented co
               thinkingConfig: resolvedThinkingConfig,
               tools: chatTools,
             };
-        const targetAi = isGemmaModel ? createGeminiClient('v1beta') : ai;
+        const targetAi = ai;
         let stream;
         try {
           stream = await targetAi.models.generateContentStream({
