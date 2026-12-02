@@ -35,7 +35,7 @@
     }
   },
   "postCreateCommand": "sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 ffmpeg clang mingw-w64 python3-venv python3-pip pkg-config libssl-dev poppler-utils imagemagick pandoc librsvg2-bin libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libsm6 libxext6 libfontconfig1 libxcursor1 libxinerama1 libxrandr2 libasound2 libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libdbus-1-3 libatspi2.0-0 libxcomposite1 libxdamage1 libxfixes3 libgbm1 libpango-1.0-0 libcairo2 && sudo mkdir -p /opt/folio-toolchains && sudo chown -R $(id -un):$(id -gn) /opt/folio-toolchains && python3 scripts/bootstrap_toolchains.py cmake msvc-cmake godot kotlinc blender python-stack playwright rust android-sdk && npm ci && npm run folio -- kb ingest-docs && npm run folio -- kb train-datasets",
-  "postStartCommand": "nohup npm run dev > /tmp/folio-dev.log 2>&1 &",
+  "postStartCommand": "bash -lc 'pgrep -f \"tsx server\\\\.ts\" >/dev/null || ((setsid -f npm run dev </dev/null >/tmp/folio-dev.log 2>&1 || nohup npm run dev </dev/null >/tmp/folio-dev.log 2>&1 &); sleep 2); if [ -n \"${CODESPACE_NAME:-}\" ] && command -v gh >/dev/null 2>&1; then gh codespace ports visibility 3001:public -c \"$CODESPACE_NAME\" >/dev/null 2>&1 || true; fi'",
   "secrets": {
     "GEMINI_API_KEY": {
       "description": "Google Gemini API key for cloud model calls inside the Codespace"
