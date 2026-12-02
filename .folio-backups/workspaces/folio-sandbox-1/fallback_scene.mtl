@@ -1,0 +1,8 @@
+newmtl folio_accent
+Kd 0.22 0.74 0.97
+Ks 0.8 0.8 0.8
+Ns 64.0
+newmtl folio_ground
+Kd 0.14 0.16 0.22
+Ks 0.2 0.2 0.2
+Ns 16.0

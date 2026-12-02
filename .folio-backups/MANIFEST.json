@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "appVersion": "v4.2 · Folio Core",
+  "backedUpAt": "2026-12-02T19:03:03.796Z",
+  "sourceHost": "Google Cloud Run (ais-dev-tyrlombdekhhovmtgmrfmf)",
+  "counts": {
+    "threads": 0,
+    "archivedTurns": 0,
+    "storedFiles": 0,
+    "workspaceFiles": 3,
+    "skippedLargeFiles": 0
+  },
+  "recoveryNote": "Restore into any Folio instance via POST /api/github/restore-from-repo, Health & Backups UI, or the folio_repo_restore tool."
+}
