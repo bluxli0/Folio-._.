@@ -25,6 +25,7 @@ import {
   searchEngineDatasets,
 } from '../data/engineDatasets';
 import { FOLIO_DOCS_SECTIONS, FolioDocSection, searchFolioDocs } from '../data/folioDocs';
+import { ConversationThread } from '../types/chat';
 
 export type DocsTabId = 'docs' | 'datasets' | 'cli' | 'sdk' | 'changelog' | 'health';
 
@@ -99,6 +100,8 @@ interface FolioDocsModalProps {
   initialTab?: DocsTabId;
   onClose: () => void;
   onSelectPrompt?: (prompt: string) => void;
+  threads?: ConversationThread[];
+  onThreadsRestored?: (restoredThreads: Array<Partial<ConversationThread> & Record<string, unknown>>) => void;
 }
 
 export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
@@ -106,6 +109,8 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
   initialTab = 'docs',
   onClose,
   onSelectPrompt,
+  threads,
+  onThreadsRestored,
 }) => {
   const [activeTab, setActiveTab] = useState<DocsTabId>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
@@ -120,6 +125,10 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
   const [restoreLlmNotice, setRestoreLlmNotice] = useState<string | null>(null);
   const [backupLabel, setBackupLabel] = useState('manual');
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
+  const [repoBackupTarget, setRepoBackupTarget] = useState('bluxli0/Folio-._.');
+  const [pushingRepoBackup, setPushingRepoBackup] = useState(false);
+  const [restoringRepoBackup, setRestoringRepoBackup] = useState(false);
+  const [repoBackupNotice, setRepoBackupNotice] = useState<string | null>(null);
   const [datasetEngine, setDatasetEngine] = useState<'all' | EngineDatasetId>('all');
   const [trainingDatasets, setTrainingDatasets] = useState(false);
   const [trainNotice, setTrainNotice] = useState<string | null>(null);
@@ -224,6 +233,81 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
       setBackupNotice('Failed to contact backup restore endpoint.');
     } finally {
       setRestoringBackupFile(null);
+    }
+  };
+
+  const handleSaveBackupToRepo = async () => {
+    if (pushingRepoBackup || restoringRepoBackup) return;
+    setPushingRepoBackup(true);
+    setRepoBackupNotice('Packing permanent chats, SQLite memory/file index, and workspace files into .folio-backups/...');
+    try {
+      const persistableThreads = (threads || []).filter(
+        (t) => !t.incognito && t.retention !== 'session' && (t.messages.length > 0 || t.title !== 'New chat')
+      );
+      const res = await fetch('/api/github/backup-to-repo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: repoBackupTarget.trim() || 'bluxli0/Folio-._.',
+          threads: persistableThreads,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        threadsBackedUp?: number;
+        workspaceFilesBackedUp?: number;
+        commitSha?: string;
+      };
+      if (json.ok) {
+        setRepoBackupNotice(
+          `Saved to ${repoBackupTarget.trim()} (.folio-backups/): ${json.threadsBackedUp ?? 0} chat(s), ${json.workspaceFilesBackedUp ?? 0} workspace file(s) · commit ${(json.commitSha || '').slice(0, 7)}`
+        );
+      } else {
+        setRepoBackupNotice(json.error || 'Failed saving backup to GitHub repo.');
+      }
+    } catch {
+      setRepoBackupNotice('Failed to reach /api/github/backup-to-repo.');
+    } finally {
+      setPushingRepoBackup(false);
+    }
+  };
+
+  const handleRestoreFromRepo = async () => {
+    if (restoringRepoBackup || pushingRepoBackup) return;
+    setRestoringRepoBackup(true);
+    setRepoBackupNotice('Pulling .folio-backups/ from GitHub repository...');
+    try {
+      const res = await fetch('/api/github/restore-from-repo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repo: repoBackupTarget.trim() || 'bluxli0/Folio-._.',
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        threadsRestored?: number;
+        archivedTurnsRestored?: number;
+        workspaceFilesRestored?: number;
+        threads?: Array<Partial<ConversationThread> & Record<string, unknown>>;
+      };
+      if (json.ok) {
+        if (Array.isArray(json.threads) && json.threads.length > 0) {
+          onThreadsRestored?.(json.threads);
+        }
+        setRepoBackupNotice(
+          `Restored ${json.threadsRestored ?? 0} chat(s), ${json.archivedTurnsRestored ?? 0} archived turn(s), and ${json.workspaceFilesRestored ?? 0} workspace file(s).`
+        );
+        void fetchSystemData();
+      } else {
+        setRepoBackupNotice(json.error || 'No .folio-backups/ found in repository.');
+      }
+    } catch {
+      setRepoBackupNotice('Failed to reach /api/github/restore-from-repo.');
+    } finally {
+      setRestoringRepoBackup(false);
     }
   };
 
@@ -1134,6 +1218,56 @@ docker run -p 3000:3000 \\
                     </div>
                   )}
                 </div>
+              </div>
+
+              {/* GitHub Repo Backup & Codespace Exhaustion Recovery */}
+              <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] p-4 sm:p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-bold text-[#0d0d0d] dark:text-white">
+                      <Database className="w-4 h-4 text-emerald-500" />
+                      <span>GitHub Repo State Backup (.folio-backups/)</span>
+                    </div>
+                    <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-1 leading-relaxed">
+                      Saves permanent chat threads, SQLite memory/file index, and workspace files directly inside{' '}
+                      <code className="font-mono">.folio-backups/</code> in your repository. Even if your monthly free Codespace hours run out or an idle container expires, any fresh Codespace (even on another GitHub account) or Docker host can restore everything cleanly.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={repoBackupTarget}
+                    onChange={(e) => setRepoBackupTarget(e.target.value)}
+                    placeholder="owner/repo"
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl text-xs bg-white dark:bg-black/30 border border-neutral-200 dark:border-white/10 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveBackupToRepo()}
+                    disabled={pushingRepoBackup || restoringRepoBackup}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-500 disabled:opacity-50 transition-colors"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>{pushingRepoBackup ? 'Backing Up...' : 'Save Backup to Repo'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreFromRepo()}
+                    disabled={pushingRepoBackup || restoringRepoBackup}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-neutral-900 dark:bg-white text-white dark:text-neutral-900 text-xs font-bold hover:opacity-90 disabled:opacity-50 transition-opacity"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{restoringRepoBackup ? 'Restoring...' : 'Restore from Repo'}</span>
+                  </button>
+                </div>
+
+                {repoBackupNotice && (
+                  <div className="px-3 py-2 rounded-xl bg-black/5 dark:bg-black/30 border border-emerald-500/30 text-xs font-mono text-emerald-800 dark:text-emerald-200">
+                    {repoBackupNotice}
+                  </div>
+                )}
               </div>
             </div>
           )}

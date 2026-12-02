@@ -91,6 +91,19 @@ function getDb(): DatabaseSync {
       created_at INTEGER NOT NULL,
       PRIMARY KEY (file_id, frame_index)
     );
+
+    CREATE TABLE IF NOT EXISTS chat_threads (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      model_id TEXT NOT NULL,
+      retention TEXT NOT NULL DEFAULT 'permanent',
+      group_name TEXT,
+      updated_at INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC);
   `);
   dbInstance = db;
   return db;
@@ -740,3 +753,314 @@ export function getStoredFileDiskPath(fileId: string): { meta: StoredFileMetadat
   if (!diskPath) return null;
   return { meta, diskPath };
 }
+
+function compactThreadForSqlite(raw: Record<string, unknown>): Record<string, unknown> | null {
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  if (!id || !/^[a-zA-Z0-9_-]{3,128}$/.test(id)) return null;
+  if (raw.incognito === true || raw.retention === 'session') return null;
+
+  const now = Date.now();
+  const expiresAt = typeof raw.expiresAt === 'number' ? raw.expiresAt : undefined;
+  if (expiresAt && expiresAt <= now) return null;
+
+  const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
+  const compactMessages = rawMessages.slice(-250).map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    const msg = m as Record<string, unknown>;
+    const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : undefined;
+    const compactAttachments = rawAttachments?.map((a) => {
+      if (!a || typeof a !== 'object') return a;
+      const att = a as Record<string, unknown>;
+      const dbFileId = typeof att.dbFileId === 'string' ? att.dbFileId : undefined;
+      const isText = Boolean(att.isText);
+      const rawText = typeof att.textContent === 'string' ? att.textContent : undefined;
+      const rawData = typeof att.data === 'string' ? att.data : undefined;
+      const rawPreview = typeof att.previewUrl === 'string' ? att.previewUrl : undefined;
+      return {
+        ...att,
+        textContent: rawText
+          ? rawText.length > 32_000
+            ? `${rawText.slice(0, 32_000)}\n... [truncated]`
+            : rawText
+          : undefined,
+        data: dbFileId || (rawData && rawData.length > 192_000) ? undefined : rawData,
+        previewUrl:
+          dbFileId && !isText
+            ? `/api/db/files/${encodeURIComponent(dbFileId)}/content`
+            : rawPreview && rawPreview.length > 192_000
+            ? undefined
+            : rawPreview,
+      };
+    });
+    const rawImages = Array.isArray(msg.imageResults) ? msg.imageResults : undefined;
+    const compactImages = rawImages?.slice(0, 4).map((img) => {
+      if (!img || typeof img !== 'object') return img;
+      const im = img as Record<string, unknown>;
+      const d = typeof im.dataUrl === 'string' ? im.dataUrl : '';
+      return d.length <= 240_000 ? im : { mimeType: im.mimeType, prompt: im.prompt };
+    });
+    return {
+      ...msg,
+      ...(compactAttachments ? { attachments: compactAttachments } : {}),
+      ...(compactImages ? { imageResults: compactImages } : {}),
+    };
+  });
+
+  const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? Math.floor(raw.createdAt) : now;
+  const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? Math.floor(raw.updatedAt) : now;
+
+  return {
+    ...raw,
+    id,
+    title: typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, 200) : 'New chat',
+    modelId: typeof raw.modelId === 'string' ? raw.modelId : 'auto',
+    retention: typeof raw.retention === 'string' ? raw.retention : 'permanent',
+    createdAt,
+    updatedAt,
+    messages: compactMessages,
+  };
+}
+
+export function upsertChatThread(rawThread: Record<string, unknown>): boolean {
+  const compact = compactThreadForSqlite(rawThread);
+  if (!compact) return false;
+  const db = getDb();
+  const payloadJson = JSON.stringify(compact);
+  if (Buffer.byteLength(payloadJson, 'utf8') > 4 * 1024 * 1024) {
+    return false;
+  }
+  db.prepare(
+    `INSERT INTO chat_threads (id, title, model_id, retention, group_name, updated_at, created_at, payload_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       model_id = excluded.model_id,
+       retention = excluded.retention,
+       group_name = excluded.group_name,
+       updated_at = excluded.updated_at,
+       payload_json = excluded.payload_json
+     WHERE excluded.updated_at >= chat_threads.updated_at`
+  ).run(
+    String(compact.id),
+    String(compact.title),
+    String(compact.modelId),
+    String(compact.retention),
+    typeof compact.groupName === 'string' ? compact.groupName.slice(0, 120) : null,
+    Number(compact.updatedAt),
+    Number(compact.createdAt),
+    payloadJson
+  );
+  return true;
+}
+
+export function upsertChatThreadsBulk(threads: Array<Record<string, unknown>>): { savedCount: number } {
+  let savedCount = 0;
+  for (const t of threads) {
+    if (upsertChatThread(t)) {
+      savedCount += 1;
+    }
+  }
+  return { savedCount };
+}
+
+export function listChatThreads(limit = 120): Array<Record<string, unknown>> {
+  const db = getDb();
+  const safeLimit = Math.min(300, Math.max(1, Math.floor(limit)));
+  const rows = db
+    .prepare(
+      `SELECT id, payload_json FROM chat_threads ORDER BY updated_at DESC LIMIT ?`
+    )
+    .all(safeLimit) as Array<{ id: string; payload_json: string }>;
+
+  const now = Date.now();
+  const out: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+      const expiresAt = typeof parsed.expiresAt === 'number' ? parsed.expiresAt : undefined;
+      if (expiresAt && expiresAt <= now) {
+        db.prepare(`DELETE FROM chat_threads WHERE id = ?`).run(row.id);
+        continue;
+      }
+      out.push(parsed);
+    } catch {
+      // Skip malformed row
+    }
+  }
+  return out;
+}
+
+export function deleteChatThread(id: string): { deleted: boolean } {
+  const cleanId = sanitizeSafeId(id, 'thread');
+  const db = getDb();
+  const info = db.prepare(`DELETE FROM chat_threads WHERE id = ?`).run(cleanId) as { changes?: number };
+  return { deleted: Number(info?.changes ?? 0) > 0 };
+}
+
+export interface FolioDbBackupSnapshot {
+  version: 1;
+  exportedAt: string;
+  threads: Array<Record<string, unknown>>;
+  archivedTurns: Array<{
+    threadId: string;
+    turnIndex: number;
+    role: string;
+    content: string;
+    tokenEstimate: number;
+    createdAt: number;
+  }>;
+  storedFiles: Array<{
+    id: string;
+    threadId: string;
+    workspaceId: string;
+    workspacePath?: string;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    isText: boolean;
+    sha256: string;
+    summary: string;
+    inlineText?: string;
+    createdAt: number;
+  }>;
+}
+
+export function exportFolioDbBackupSnapshot(): FolioDbBackupSnapshot {
+  const db = getDb();
+  const threads = listChatThreads(200);
+
+  const turnRows = db
+    .prepare(
+      `SELECT thread_id, turn_index, role, content, token_estimate, created_at
+       FROM archived_turns
+       ORDER BY created_at DESC, turn_index ASC
+       LIMIT 1500`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const fileRows = db
+    .prepare(
+      `SELECT id, thread_id, workspace_id, workspace_path, name, mime_type, size_bytes, is_text, sha256, summary, inline_text, created_at
+       FROM stored_files
+       ORDER BY created_at DESC
+       LIMIT 200`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    threads,
+    archivedTurns: turnRows.map((r) => ({
+      threadId: String(r.thread_id),
+      turnIndex: Number(r.turn_index),
+      role: String(r.role),
+      content: String(r.content).slice(0, 16_000),
+      tokenEstimate: Number(r.token_estimate || 0),
+      createdAt: Number(r.created_at || Date.now()),
+    })),
+    storedFiles: fileRows.map((r) => ({
+      id: String(r.id),
+      threadId: String(r.thread_id),
+      workspaceId: String(r.workspace_id),
+      workspacePath: r.workspace_path ? String(r.workspace_path) : undefined,
+      name: String(r.name),
+      mimeType: String(r.mime_type),
+      sizeBytes: Number(r.size_bytes || 0),
+      isText: Boolean(r.is_text),
+      sha256: String(r.sha256),
+      summary: String(r.summary || ''),
+      inlineText:
+        typeof r.inline_text === 'string' && r.inline_text.length <= 256 * 1024
+          ? r.inline_text
+          : undefined,
+      createdAt: Number(r.created_at || Date.now()),
+    })),
+  };
+}
+
+export function importFolioDbBackupSnapshot(snapshot: unknown): {
+  threadsRestored: number;
+  archivedTurnsRestored: number;
+  filesRestored: number;
+} {
+  if (!snapshot || typeof snapshot !== 'object') {
+    throw new Error('Invalid DB backup snapshot.');
+  }
+  const snap = snapshot as Partial<FolioDbBackupSnapshot>;
+  const db = getDb();
+
+  let threadsRestored = 0;
+  if (Array.isArray(snap.threads)) {
+    const res = upsertChatThreadsBulk(
+      snap.threads.filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+    );
+    threadsRestored = res.savedCount;
+  }
+
+  let archivedTurnsRestored = 0;
+  if (Array.isArray(snap.archivedTurns)) {
+    const insTurn = db.prepare(
+      `INSERT OR IGNORE INTO archived_turns (thread_id, turn_index, role, content, token_estimate, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    const insFts = db.prepare(
+      `INSERT INTO archived_turns_fts (thread_id, turn_index, role, content) VALUES (?, ?, ?, ?)`
+    );
+    const hasFts = db.prepare(
+      `SELECT 1 FROM archived_turns WHERE thread_id = ? AND turn_index = ? LIMIT 1`
+    );
+    for (const t of snap.archivedTurns.slice(0, 2000)) {
+      if (!t || typeof t !== 'object') continue;
+      const threadId = sanitizeSafeId(String(t.threadId || ''), 'thread');
+      const turnIndex = Math.max(0, Math.floor(Number(t.turnIndex || 0)));
+      const content = typeof t.content === 'string' ? t.content : '';
+      if (!content) continue;
+      const existed = hasFts.get(threadId, turnIndex);
+      if (existed) continue;
+      insTurn.run(
+        threadId,
+        turnIndex,
+        t.role === 'model' ? 'model' : 'user',
+        content,
+        Math.max(0, Math.floor(Number(t.tokenEstimate || Math.ceil(content.length / 3.6)))),
+        Math.floor(Number(t.createdAt || Date.now()))
+      );
+      insFts.run(threadId, turnIndex, t.role === 'model' ? 'model' : 'user', content);
+      archivedTurnsRestored += 1;
+    }
+  }
+
+  let filesRestored = 0;
+  if (Array.isArray(snap.storedFiles)) {
+    const hasFile = db.prepare(`SELECT id FROM stored_files WHERE id = ? LIMIT 1`);
+    const insFile = db.prepare(
+      `INSERT OR IGNORE INTO stored_files
+        (id, thread_id, workspace_id, workspace_path, name, mime_type, size_bytes, is_text, sha256, summary, inline_text, blob_data, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+    );
+    for (const f of snap.storedFiles.slice(0, 300)) {
+      if (!f || typeof f !== 'object') continue;
+      const fileId = sanitizeSafeId(String(f.id || ''), 'file');
+      if (hasFile.get(fileId)) continue;
+      insFile.run(
+        fileId,
+        sanitizeSafeId(String(f.threadId || 'global'), 'global'),
+        sanitizeSafeId(String(f.workspaceId || 'folio-sandbox-1'), 'ws'),
+        typeof f.workspacePath === 'string' ? f.workspacePath.slice(0, 512) : null,
+        String(f.name || 'file').slice(0, 256),
+        String(f.mimeType || 'application/octet-stream').slice(0, 128),
+        Math.max(0, Math.floor(Number(f.sizeBytes || 0))),
+        f.isText ? 1 : 0,
+        String(f.sha256 || '').slice(0, 128),
+        String(f.summary || '').slice(0, 2000),
+        typeof f.inlineText === 'string' ? f.inlineText : null,
+        Math.floor(Number(f.createdAt || Date.now()))
+      );
+      filesRestored += 1;
+    }
+  }
+
+  return { threadsRestored, archivedTurnsRestored, filesRestored };
+}
+

@@ -29,9 +29,13 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
+  ChatMessage,
+  ConversationThread,
   CustomFunctionToolDef,
   FontPresetId,
   InstructionProfile,
+  ModelChoiceId,
+  RetentionMode,
 } from './types/chat';
 import { studioLogger } from './utils/studioLogger';
 
@@ -553,4 +557,196 @@ export async function saveArchivedMemoryToFirestore(
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+function sanitizeMessagesForFirestore(messages: ChatMessage[]): Array<Record<string, unknown>> {
+  const recent = messages.slice(-160);
+  const compact = recent.map((m) => {
+    const out: Record<string, unknown> = {
+      id: (m.id || '').slice(0, 128),
+      role: m.role === 'model' ? 'model' : 'user',
+      text: (m.text || '').slice(0, 24000),
+      createdAt: Math.max(0, Math.floor(m.createdAt || Date.now())),
+    };
+    if (typeof m.thoughts === 'string' && m.thoughts) {
+      out.thoughts = m.thoughts.slice(0, 8000);
+    }
+    if (typeof m.durationMs === 'number' && Number.isFinite(m.durationMs)) {
+      out.durationMs = Math.max(0, Math.floor(m.durationMs));
+    }
+    if (m.modelId) out.modelId = m.modelId;
+    if (m.fallbackFrom) out.fallbackFrom = m.fallbackFrom;
+    if (typeof m.error === 'string' && m.error) out.error = m.error.slice(0, 1000);
+    if (typeof m.pinned === 'boolean') out.pinned = m.pinned;
+    if (Array.isArray(m.toolCalls) && m.toolCalls.length > 0) {
+      out.toolCalls = m.toolCalls.slice(0, 25).map((tc) => ({
+        id: String(tc.id || '').slice(0, 128),
+        name: String(tc.name || '').slice(0, 64),
+        status: tc.status,
+        ...(typeof tc.durationMs === 'number' ? { durationMs: Math.floor(tc.durationMs) } : {}),
+      }));
+    }
+    if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+      out.attachments = m.attachments.slice(0, 12).map((a) => {
+        const refObj: Record<string, unknown> = {
+          id: String(a.id || '').slice(0, 128),
+          name: String(a.name || 'file').slice(0, 256),
+          mimeType: String(a.mimeType || 'application/octet-stream').slice(0, 128),
+          size: Math.max(0, Math.floor(a.size || 0)),
+          isText: Boolean(a.isText),
+        };
+        if (a.dbFileId) refObj.dbFileId = String(a.dbFileId).slice(0, 128);
+        if (a.sha256) refObj.sha256 = String(a.sha256).slice(0, 128);
+        if (a.storage) refObj.storage = a.storage;
+        if (a.workspacePath) refObj.workspacePath = String(a.workspacePath).slice(0, 512);
+        if (a.source) refObj.source = a.source;
+        if (a.linkUrl) refObj.linkUrl = String(a.linkUrl).slice(0, 1024);
+        if (typeof a.videoDurationSec === 'number') refObj.videoDurationSec = a.videoDurationSec;
+        if (typeof a.videoFrameCount === 'number') refObj.videoFrameCount = a.videoFrameCount;
+        if (a.dbFileId && !a.isText) {
+          refObj.previewUrl = `/api/db/files/${encodeURIComponent(a.dbFileId)}/content`;
+        }
+        return refObj;
+      });
+    }
+    return out;
+  });
+
+  // Ensure total message array size fits comfortably under Firestore's 1 MiB document limit
+  while (compact.length > 4 && JSON.stringify(compact).length > 680_000) {
+    compact.shift();
+  }
+  return compact;
+}
+
+export function subscribeUserThreads(
+  uid: string,
+  onData: (threads: Array<Partial<ConversationThread> & { id: string; createdAt: number; updatedAt: number }>) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const colPath = `users/${uid}/threads`;
+  const q = query(collection(db, colPath), where('ownerId', '==', uid));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const now = Date.now();
+      const threads = snapshot.docs
+        .map((d) => {
+          const data = d.data();
+          const createdAtMs =
+            typeof data.createdAtMs === 'number'
+              ? data.createdAtMs
+              : data.createdAt?.toMillis?.() ?? now;
+          const updatedAtMs =
+            typeof data.updatedAtMs === 'number'
+              ? data.updatedAtMs
+              : data.updatedAt?.toMillis?.() ?? now;
+          return {
+            id: d.id,
+            title: String(data.title || 'New chat'),
+            modelId: (typeof data.modelId === 'string' ? data.modelId : 'auto') as ModelChoiceId,
+            retention: (typeof data.retention === 'string' ? data.retention : 'permanent') as RetentionMode,
+            systemInstruction:
+              typeof data.systemInstruction === 'string' ? data.systemInstruction : undefined,
+            groupName: typeof data.groupName === 'string' ? data.groupName : undefined,
+            autoFallback:
+              typeof data.autoFallback === 'boolean' ? data.autoFallback : true,
+            immersivePureCode:
+              typeof data.immersivePureCode === 'boolean' ? data.immersivePureCode : false,
+            expiresAt: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
+            messages: Array.isArray(data.messages) ? (data.messages as ChatMessage[]) : [],
+            createdAt: createdAtMs,
+            updatedAt: updatedAtMs,
+          };
+        })
+        .filter((t) => !t.expiresAt || t.expiresAt > now)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onData(threads);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, colPath);
+      } catch (wrapped) {
+        onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function saveThreadToFirestore(
+  uid: string,
+  thread: ConversationThread
+): Promise<void> {
+  if (thread.incognito || thread.retention === 'session') return;
+  const safeId = thread.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!safeId) return;
+  const docPath = `users/${uid}/threads/${safeId}`;
+  const ref = doc(db, 'users', uid, 'threads', safeId);
+
+  const retention: Exclude<RetentionMode, 'session'> =
+    thread.retention === '5m' || thread.retention === '1h' || thread.retention === '24h'
+      ? thread.retention
+      : 'permanent';
+
+  const now = Date.now();
+  const createdAtMs = Math.max(0, Math.floor(thread.createdAt || now));
+  const updatedAtMs = Math.max(createdAtMs, Math.floor(thread.updatedAt || now));
+  const messages = sanitizeMessagesForFirestore(thread.messages || []);
+
+  const commonFields: Record<string, unknown> = {
+    title: (thread.title || 'New chat').trim().slice(0, 200) || 'New chat',
+    modelId: (thread.modelId || 'auto').slice(0, 64),
+    retention,
+    updatedAtMs,
+    messages,
+    ...(typeof thread.systemInstruction === 'string'
+      ? { systemInstruction: thread.systemInstruction.slice(0, 16000) }
+      : {}),
+    ...(typeof thread.groupName === 'string' && thread.groupName.trim()
+      ? { groupName: thread.groupName.trim().slice(0, 120) }
+      : {}),
+    ...(typeof thread.autoFallback === 'boolean' ? { autoFallback: thread.autoFallback } : {}),
+    ...(typeof thread.immersivePureCode === 'boolean'
+      ? { immersivePureCode: thread.immersivePureCode }
+      : {}),
+    ...(typeof thread.expiresAt === 'number' && Number.isFinite(thread.expiresAt)
+      ? { expiresAtMs: Math.max(0, Math.floor(thread.expiresAt)) }
+      : {}),
+  };
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        id: safeId,
+        ownerId: uid,
+        createdAtMs,
+        ...commonFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...commonFields,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteThreadFromFirestore(
+  uid: string,
+  threadId: string
+): Promise<void> {
+  const safeId = threadId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  if (!safeId) return;
+  const docPath = `users/${uid}/threads/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'threads', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+}
+
 

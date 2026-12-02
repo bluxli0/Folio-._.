@@ -248,6 +248,77 @@
         }
       },
       "required": ["id", "ownerId", "threadId", "turnStart", "turnEnd", "digest", "keywords", "tokenEstimate", "createdAt", "updatedAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Persisted user conversation thread synchronized across devices (non-incognito threads with native Firestore message maps)",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "modelId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "retention": {
+          "type": "string",
+          "enum": ["5m", "1h", "24h", "permanent"]
+        },
+        "systemInstruction": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "groupName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "autoFallback": {
+          "type": "boolean"
+        },
+        "immersivePureCode": {
+          "type": "boolean"
+        },
+        "createdAtMs": {
+          "type": "integer"
+        },
+        "updatedAtMs": {
+          "type": "integer"
+        },
+        "expiresAtMs": {
+          "type": "integer"
+        },
+        "messages": {
+          "type": "array",
+          "description": "Native array of message maps (text, role, toolCalls, compact attachment refs)",
+          "items": {
+            "type": "object"
+          }
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "title", "modelId", "retention", "createdAtMs", "updatedAtMs", "messages", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -280,6 +351,12 @@
         "$ref": "#/entities/ArchivedMemoryChunk"
       },
       "description": "User-owned overflow conversation memory digests archived when threads exceed active context budget."
+    },
+    "/users/{userId}/threads/{threadId}": {
+      "schema": {
+        "$ref": "#/entities/ChatThread"
+      },
+      "description": "User-owned persistent conversation threads synced across origins and devices."
     }
   }
 }

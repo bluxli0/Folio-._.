@@ -166,6 +166,41 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidChatThread(data, userId, threadId) {
+      return data.keys().hasAll(['id', 'ownerId', 'title', 'modelId', 'retention', 'createdAtMs', 'updatedAtMs', 'messages', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'title', 'modelId', 'retention', 'systemInstruction', 'groupName', 'autoFallback', 'immersivePureCode', 'createdAtMs', 'updatedAtMs', 'expiresAtMs', 'messages', 'createdAt', 'updatedAt'])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == threadId
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.modelId is string
+        && data.modelId.size() >= 1
+        && data.modelId.size() <= 64
+        && data.retention is string
+        && data.retention in ['5m', '1h', '24h', 'permanent']
+        && (!data.keys().hasAny(['systemInstruction']) || (data.systemInstruction is string && data.systemInstruction.size() <= 16000))
+        && (!data.keys().hasAny(['groupName']) || (data.groupName is string && data.groupName.size() <= 120))
+        && (!data.keys().hasAny(['autoFallback']) || data.autoFallback is bool)
+        && (!data.keys().hasAny(['immersivePureCode']) || data.immersivePureCode is bool)
+        && data.createdAtMs is int
+        && data.createdAtMs >= 0
+        && data.updatedAtMs is int
+        && data.updatedAtMs >= 0
+        && (!data.keys().hasAny(['expiresAtMs']) || (data.expiresAtMs is int && data.expiresAtMs >= 0))
+        && data.messages is list
+        && data.messages.size() <= 200
+        && (data.messages.size() == 0 || data.messages[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -297,6 +332,34 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['turnEnd', 'digest', 'keywords', 'tokenEstimate', 'updatedAt']);
 
         allow delete: if isValidId(userId) && isValidId(memoryId) && isVerifiedUser() && isOwner(userId);
+      }
+
+      match /threads/{threadId} {
+        allow get: if isValidId(userId) && isValidId(threadId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(threadId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId, threadId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isValidId(userId)
+          && isValidId(threadId)
+          && isVerifiedUser()
+          && isOwner(userId)
+          && isValidChatThread(incoming(), userId, threadId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAtMs == existing().createdAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'modelId', 'retention', 'systemInstruction', 'groupName', 'autoFallback', 'immersivePureCode', 'updatedAtMs', 'expiresAtMs', 'messages', 'updatedAt']);
+
+        allow delete: if isValidId(userId) && isValidId(threadId) && isVerifiedUser() && isOwner(userId);
       }
     }
   }

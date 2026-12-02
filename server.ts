@@ -34,18 +34,24 @@ import { ENGINE_DATASETS, type EngineDatasetId, searchEngineDatasets } from './s
 import { FOLIO_DOCS_SECTIONS, searchFolioDocs } from './src/data/folioDocs';
 import {
   archiveThreadTurns,
+  deleteChatThread,
+  exportFolioDbBackupSnapshot,
   getStoredFileBinary,
   getStoredFileDiskPath,
   getStoredFileMeta,
   getStoredVideoFrame,
   getStoredVideoFrames,
   getThreadArchiveStats,
+  importFolioDbBackupSnapshot,
+  listChatThreads,
   listStoredFiles,
   readArchivedTurnRange,
   readStoredFileSlice,
   saveStoredVideoFrames,
   searchArchivedMemory,
   storeFileInDb,
+  upsertChatThread,
+  upsertChatThreadsBulk,
 } from './server/folioDb';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1831,7 +1837,7 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
 1. Match **Engine Studio Demo quality** every single time — NEVER output minimal 1-primitive placeholders! Always compose multi-layered atmospheric backdrops, multi-stop gradients (\`gradient\`, \`bayer4/bayer8\`, \`wetGlaze*\`), dynamic contact shadows & Marker Trick specular highlights, smooth easing or physics/IK kinematics, particle depth, storyboard camera framing, and matching math audio.
 2. Always call \`validate_creative_code\` before emitting your final JSON block.`;
 
-  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `FOLIO ${FOLIO_CURRENT_VERSION}: Supports \`evo\`, \`stopmotion\`, \`pixelart\`, \`threejs\`, \`liquidmotion\`, \`bbmodel\`, \`chart\`, \`quiz\`, \`html\`/\`tsx\`, plus DB memory/file/GitHub tools (\`memory_archive_search\`, \`folio_db_read_file\`, \`workspace_*\`, \`github_list_codespaces\`, \`folio_docs_lookup\`).`;
+  const COMPACT_STUDIO_CAPABILITY_SUMMARY = `FOLIO ${FOLIO_CURRENT_VERSION}: Supports \`evo\`, \`stopmotion\`, \`pixelart\`, \`threejs\`, \`liquidmotion\`, \`bbmodel\`, \`chart\`, \`quiz\`, \`html\`/\`tsx\`, plus DB memory/file/GitHub tools (\`memory_archive_search\`, \`folio_db_read_file\`, \`workspace_*\`, \`github_list_codespaces\`, \`folio_repo_backup\`, \`folio_repo_restore\`, \`folio_docs_lookup\`).`;
 
   const ghCliPath = getGitHubCliBinary();
   const blenderBin = getBlenderBinary();
@@ -1901,7 +1907,7 @@ Whenever generating \`stopmotion\`, \`pixelart\`, \`evo\`, \`threejs\`, \`liquid
     ghCodespaces.find((c) => c.repo.toLowerCase().includes('folio')) || ghCodespaces[0] || null;
   const primaryComputeHint =
     process.env.CODESPACES !== 'true' && primaryCodespace
-      ? ` | PRIMARY COMPUTE WORKSPACE: GitHub Codespace ${primaryCodespace.name} (${primaryCodespace.state}, 8 GB RAM, 32 GB disk, Blender 3.6 + Godot 4.3 + CMake + Kotlin + Android SDK/Gradle + Rust/wasm-pack + Playwright Chromium + NumPy/Pillow/OpenCV/Trimesh + Poppler/Pandoc/ImageMagick + FFmpeg) — blender_cli, godot_cli, cmake_build, kotlin_compile, python_exec, playwright_inspect, ffmpeg_cli, pdf_inspect, rust_build, and codespace_exec automatically route to & sync outputs from this Codespace; NEVER claim Blender/Godot/Playwright/Rust isn't installed!`
+      ? ` | PRIMARY COMPUTE WORKSPACE: GitHub Codespace ${primaryCodespace.name} (${primaryCodespace.state}, 8 GB RAM, 32 GB disk, Blender 3.6 + Godot 4.3 + CMake + Kotlin + Android SDK/Gradle + Rust/wasm-pack + Playwright Chromium + NumPy/Pillow/OpenCV/Trimesh + Poppler/Pandoc/ImageMagick + FFmpeg) — blender_cli, godot_cli, cmake_build, kotlin_compile, python_exec, playwright_inspect, ffmpeg_cli, pdf_inspect, rust_build, and codespace_exec automatically route to & sync outputs from this Codespace; NEVER claim Blender/Godot/Playwright/Rust isn't installed! Also use folio_repo_backup / folio_repo_restore to persist/restore chats & workspaces inside the GitHub repo (.folio-backups/) if a Codespace runs out of hours.`
       : '';
 
   const LIVE_ENV_CONTEXT = needsEnvDetails
@@ -5347,6 +5353,80 @@ app.get('/api/db/memory/:threadId', (req: Request, res: Response) => {
   res.json({ ok: true, threadId, ...stats, turns });
 });
 
+function validateSameOriginHeader(req: Request, res: Response): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  const expectedHost = (req.headers['x-forwarded-host'] as string) || req.get('host') || '';
+  try {
+    const originHost = new URL(originHeader).host;
+    if (expectedHost && originHost !== expectedHost.split(',')[0].trim()) {
+      res.status(403).json({ ok: false, error: 'Cross-origin write request rejected.' });
+      return false;
+    }
+    return true;
+  } catch {
+    res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+    return false;
+  }
+}
+
+app.get('/api/db/threads', (req: Request, res: Response) => {
+  try {
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
+    const threads = listChatThreads(Number.isFinite(limit) ? limit : 120);
+    res.json({ ok: true, threads });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to load threads from SQLite.',
+    });
+  }
+});
+
+app.post('/api/db/threads', (req: Request, res: Response) => {
+  if (!validateSameOriginHeader(req, res)) return;
+  try {
+    const { thread, threads } = req.body as {
+      thread?: Record<string, unknown>;
+      threads?: Array<Record<string, unknown>>;
+    };
+    if (Array.isArray(threads)) {
+      const result = upsertChatThreadsBulk(threads);
+      res.json({ ok: true, savedCount: result.savedCount });
+      return;
+    }
+    if (thread && typeof thread === 'object') {
+      const saved = upsertChatThread(thread);
+      res.json({ ok: true, savedCount: saved ? 1 : 0 });
+      return;
+    }
+    res.status(400).json({ ok: false, error: 'Provide "thread" or "threads" payload.' });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to save chat threads to SQLite.',
+    });
+  }
+});
+
+app.delete('/api/db/threads/:id', (req: Request, res: Response) => {
+  if (!validateSameOriginHeader(req, res)) return;
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ ok: false, error: 'Thread id is required.' });
+      return;
+    }
+    const result = deleteChatThread(id);
+    res.json({ ok: true, id, deleted: result.deleted });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to delete chat thread.',
+    });
+  }
+});
+
 async function executeWorkspaceScript(
   workspaceDir: string,
   opts: {
@@ -7502,13 +7582,17 @@ app.post('/api/github/codespaces/create', async (req: Request, res: Response) =>
     }
 
     if (!csRes.ok) {
+      const errStr = (csJson.message as string | undefined) || csBodyText;
+      const quotaInfo = detectCodespaceQuotaOrAccessError(csRes.status, errStr);
       res.status(csRes.status).json({
         ok: false,
         status: csRes.status,
         oauthScopes: oauthScopes ? oauthScopes.split(',').map((s) => s.trim()).filter(Boolean) : [],
         acceptedPermissions,
         synced,
-        error: (csJson.message as string | undefined) || csBodyText,
+        codespaceQuotaExhausted: quotaInfo.exhausted,
+        recoveryOptions: quotaInfo.exhausted ? quotaInfo.recoveryOptions : undefined,
+        error: quotaInfo.exhausted ? quotaInfo.reason : errStr,
         details: csJson,
       });
       return;
@@ -7938,11 +8022,15 @@ app.post('/api/github/codespaces/recreate', async (req: Request, res: Response) 
     }
 
     if (!csRes.ok) {
+      const errStr = (csJson.message as string | undefined) || csBodyText;
+      const quotaInfo = detectCodespaceQuotaOrAccessError(csRes.status, errStr);
       res.status(csRes.status).json({
         ok: false,
         synced,
         deletedOld,
-        error: (csJson.message as string | undefined) || csBodyText,
+        codespaceQuotaExhausted: quotaInfo.exhausted,
+        recoveryOptions: quotaInfo.exhausted ? quotaInfo.recoveryOptions : undefined,
+        error: quotaInfo.exhausted ? quotaInfo.reason : errStr,
       });
       return;
     }
@@ -8016,6 +8104,461 @@ app.post('/api/github/sync-app', async (req: Request, res: Response) => {
     res.status(400).json({
       ok: false,
       error: err instanceof Error ? err.message : 'Failed to sync app repository.',
+    });
+  }
+});
+
+const DEFAULT_BACKUP_REPO = process.env.FOLIO_BACKUP_REPO || 'bluxli0/Folio-._.';
+
+async function backupFolioStateToGitHubRepo(
+  token: string,
+  rawRepo?: string,
+  requestedBranch?: string,
+  commitMessage?: string,
+  clientThreads?: Array<Record<string, unknown>>
+): Promise<{
+  ok: true;
+  owner: string;
+  repo: string;
+  branch: string;
+  commitSha: string;
+  commitUrl: string;
+  pushedFiles: number;
+  threadsBackedUp: number;
+  archivedTurnsBackedUp: number;
+  storedFilesBackedUp: number;
+  workspaceFilesBackedUp: number;
+  skippedLargeFiles: number;
+}> {
+  if (Array.isArray(clientThreads) && clientThreads.length > 0) {
+    upsertChatThreadsBulk(clientThreads);
+  }
+
+  const parsed = parseGitHubRepoSpec((rawRepo || DEFAULT_BACKUP_REPO).trim(), requestedBranch);
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'Folio-Studio',
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+  const repoRes = await fetch(repoBase, { headers });
+  if (!repoRes.ok) {
+    const errTxt = await repoRes.text();
+    throw new Error(`Repository lookup failed (${repoRes.status}): ${errTxt}`);
+  }
+  const repoMeta = (await repoRes.json()) as { default_branch?: string; html_url?: string };
+  const defaultBranch = repoMeta.default_branch || 'main';
+  const targetBranch = (parsed.branch || defaultBranch).trim();
+
+  let parentCommitSha: string | null = null;
+  let baseTreeSha: string | null = null;
+  let refExists = false;
+
+  const refRes = await fetch(`${repoBase}/git/ref/heads/${encodeURIComponent(targetBranch)}`, { headers });
+  if (refRes.ok) {
+    const refJson = (await refRes.json()) as { object?: { sha?: string } };
+    parentCommitSha = refJson.object?.sha || null;
+    refExists = Boolean(parentCommitSha);
+  } else if (targetBranch !== defaultBranch) {
+    const defRefRes = await fetch(`${repoBase}/git/ref/heads/${encodeURIComponent(defaultBranch)}`, { headers });
+    if (defRefRes.ok) {
+      const defJson = (await defRefRes.json()) as { object?: { sha?: string } };
+      parentCommitSha = defJson.object?.sha || null;
+    }
+  }
+
+  if (!parentCommitSha) {
+    const initRes = await fetch(`${repoBase}/contents/README.md`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({
+        message: 'Initialize repository for Folio Studio backups',
+        content: Buffer.from(`# ${parsed.repo}\n`, 'utf8').toString('base64'),
+        branch: targetBranch,
+      }),
+    });
+    if (!initRes.ok) {
+      const initErr = await initRes.text();
+      throw new Error(`Could not initialize empty repository (${initRes.status}): ${initErr}`);
+    }
+    const initJson = (await initRes.json()) as { commit?: { sha?: string } };
+    parentCommitSha = initJson.commit?.sha || null;
+    refExists = true;
+  }
+
+  if (parentCommitSha) {
+    const commitRes = await fetch(`${repoBase}/git/commits/${encodeURIComponent(parentCommitSha)}`, { headers });
+    if (commitRes.ok) {
+      const commitJson = (await commitRes.json()) as { tree?: { sha?: string } };
+      baseTreeSha = commitJson.tree?.sha || null;
+    }
+  }
+
+  const dbSnapshot = exportFolioDbBackupSnapshot();
+  const backupFiles: Array<{ path: string; content: Buffer }> = [];
+
+  backupFiles.push({
+    path: '.folio-backups/threads.json',
+    content: Buffer.from(
+      JSON.stringify(
+        {
+          version: 1,
+          exportedAt: dbSnapshot.exportedAt,
+          threads: dbSnapshot.threads,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    ),
+  });
+
+  backupFiles.push({
+    path: '.folio-backups/db-snapshot.json',
+    content: Buffer.from(JSON.stringify(dbSnapshot), 'utf8'),
+  });
+
+  let workspaceFilesBackedUp = 0;
+  let skippedLargeFiles = 0;
+  let totalWsBytes = 0;
+  const MAX_SINGLE_WS_FILE = 1536 * 1024;
+  const MAX_TOTAL_WS_BYTES = 18 * 1024 * 1024;
+
+  try {
+    const wsEntries = await fs.promises.readdir(WORKSPACES_ROOT, { withFileTypes: true });
+    for (const entry of wsEntries) {
+      if (!entry.isDirectory() || !/^[a-zA-Z0-9_-]{3,64}$/.test(entry.name)) continue;
+      const wsDir = path.join(WORKSPACES_ROOT, entry.name);
+      const scanned = await scanWorkspaceFiles(wsDir).catch(() => ({ files: [] }));
+      for (const f of scanned.files) {
+        if (workspaceFilesBackedUp >= 150) {
+          skippedLargeFiles += 1;
+          continue;
+        }
+        if (f.size > MAX_SINGLE_WS_FILE || totalWsBytes + f.size > MAX_TOTAL_WS_BYTES) {
+          skippedLargeFiles += 1;
+          continue;
+        }
+        if (f.path.includes('node_modules/') || f.path.includes('.git/')) continue;
+        try {
+          const fullPath = resolveWorkspaceFilePath(wsDir, f.path);
+          const raw = await fs.promises.readFile(fullPath);
+          totalWsBytes += raw.length;
+          backupFiles.push({
+            path: `.folio-backups/workspaces/${entry.name}/${f.path.replace(/^\/+/, '')}`,
+            content: raw,
+          });
+          workspaceFilesBackedUp += 1;
+        } catch {
+          // Ignore unreadable workspace file
+        }
+      }
+    }
+  } catch {
+    // Ignore workspace enumeration failure
+  }
+
+  const manifest = {
+    version: 1,
+    appVersion: FOLIO_CURRENT_VERSION,
+    backedUpAt: new Date().toISOString(),
+    sourceHost: detectRuntimeHost(),
+    counts: {
+      threads: dbSnapshot.threads.length,
+      archivedTurns: dbSnapshot.archivedTurns.length,
+      storedFiles: dbSnapshot.storedFiles.length,
+      workspaceFiles: workspaceFilesBackedUp,
+      skippedLargeFiles,
+    },
+    recoveryNote:
+      'Restore into any Folio instance via POST /api/github/restore-from-repo, Health & Backups UI, or the folio_repo_restore tool.',
+  };
+
+  backupFiles.push({
+    path: '.folio-backups/MANIFEST.json',
+    content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'),
+  });
+
+  const treeEntries: Array<{ path: string; mode: '100644'; type: 'blob'; sha: string }> = [];
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < backupFiles.length; i += BATCH_SIZE) {
+    const chunk = backupFiles.slice(i, i + BATCH_SIZE);
+    const uploaded = await Promise.all(
+      chunk.map(async (item) => {
+        const blobRes = await fetch(`${repoBase}/git/blobs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            content: item.content.toString('base64'),
+            encoding: 'base64',
+          }),
+        });
+        if (!blobRes.ok) {
+          const blobErr = await blobRes.text();
+          throw new Error(`Failed uploading backup "${item.path}" (${blobRes.status}): ${blobErr}`);
+        }
+        const blobJson = (await blobRes.json()) as { sha: string };
+        return {
+          path: item.path,
+          mode: '100644' as const,
+          type: 'blob' as const,
+          sha: blobJson.sha,
+        };
+      })
+    );
+    treeEntries.push(...uploaded);
+  }
+
+  const treeRes = await fetch(`${repoBase}/git/trees`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ...(baseTreeSha ? { base_tree: baseTreeSha } : {}),
+      tree: treeEntries,
+    }),
+  });
+  if (!treeRes.ok) {
+    const treeErr = await treeRes.text();
+    throw new Error(`Git backup tree creation failed (${treeRes.status}): ${treeErr}`);
+  }
+  const treeJson = (await treeRes.json()) as { sha: string };
+
+  const msgText = (
+    commitMessage ||
+    `Folio Studio state backup (${dbSnapshot.threads.length} chats, ${workspaceFilesBackedUp} workspace files)`
+  ).trim();
+  const newCommitRes = await fetch(`${repoBase}/git/commits`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      message: msgText,
+      tree: treeJson.sha,
+      parents: parentCommitSha ? [parentCommitSha] : [],
+    }),
+  });
+  if (!newCommitRes.ok) {
+    const commitErr = await newCommitRes.text();
+    throw new Error(`Git backup commit failed (${newCommitRes.status}): ${commitErr}`);
+  }
+  const newCommitJson = (await newCommitRes.json()) as { sha: string; html_url?: string };
+
+  if (refExists) {
+    const patchRes = await fetch(`${repoBase}/git/refs/heads/${encodeURIComponent(targetBranch)}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ sha: newCommitJson.sha, force: false }),
+    });
+    if (!patchRes.ok) {
+      const patchErr = await patchRes.text();
+      throw new Error(`Backup branch push failed (${patchRes.status}): ${patchErr}`);
+    }
+  } else {
+    const createRefRes = await fetch(`${repoBase}/git/refs`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ref: `refs/heads/${targetBranch}`,
+        sha: newCommitJson.sha,
+      }),
+    });
+    if (!createRefRes.ok) {
+      const refErr = await createRefRes.text();
+      throw new Error(`Backup branch creation failed (${createRefRes.status}): ${refErr}`);
+    }
+  }
+
+  const repoUrl = repoMeta.html_url || `https://github.com/${parsed.owner}/${parsed.repo}`;
+  return {
+    ok: true,
+    owner: parsed.owner,
+    repo: parsed.repo,
+    branch: targetBranch,
+    commitSha: newCommitJson.sha,
+    commitUrl: newCommitJson.html_url || `${repoUrl}/commit/${newCommitJson.sha}`,
+    pushedFiles: treeEntries.length,
+    threadsBackedUp: dbSnapshot.threads.length,
+    archivedTurnsBackedUp: dbSnapshot.archivedTurns.length,
+    storedFilesBackedUp: dbSnapshot.storedFiles.length,
+    workspaceFilesBackedUp,
+    skippedLargeFiles,
+  };
+}
+
+async function restoreFolioStateFromGitHubRepo(
+  token: string | null,
+  rawRepo?: string,
+  requestedBranch?: string
+): Promise<{
+  ok: boolean;
+  repo: string;
+  branch: string;
+  manifest?: Record<string, unknown>;
+  threadsRestored: number;
+  archivedTurnsRestored: number;
+  filesRestored: number;
+  workspaceFilesRestored: number;
+  threads: Array<Record<string, unknown>>;
+  error?: string;
+}> {
+  const parsed = parseGitHubRepoSpec((rawRepo || DEFAULT_BACKUP_REPO).trim(), requestedBranch);
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'Folio-Studio',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  const repoBase = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+  const repoRes = await fetch(repoBase, { headers });
+  if (!repoRes.ok) {
+    const errTxt = await repoRes.text();
+    throw new Error(`Repository lookup failed (${repoRes.status}): ${errTxt}`);
+  }
+  const repoMeta = (await repoRes.json()) as { default_branch?: string };
+  const targetBranch = (parsed.branch || repoMeta.default_branch || 'main').trim();
+
+  const treeRes = await fetch(`${repoBase}/git/trees/${encodeURIComponent(targetBranch)}?recursive=1`, { headers });
+  if (!treeRes.ok) {
+    const treeErr = await treeRes.text();
+    throw new Error(`Could not read repository tree (${treeRes.status}): ${treeErr}`);
+  }
+  const treeJson = (await treeRes.json()) as {
+    tree?: Array<{ path?: string; type?: string; sha?: string; size?: number }>;
+  };
+
+  const backupNodes = (treeJson.tree || []).filter(
+    (n) => n.type === 'blob' && n.sha && typeof n.path === 'string' && n.path.startsWith('.folio-backups/')
+  );
+  if (backupNodes.length === 0) {
+    return {
+      ok: false,
+      repo: `${parsed.owner}/${parsed.repo}`,
+      branch: targetBranch,
+      threadsRestored: 0,
+      archivedTurnsRestored: 0,
+      filesRestored: 0,
+      workspaceFilesRestored: 0,
+      threads: [],
+      error: `No .folio-backups/ directory found in ${parsed.owner}/${parsed.repo} (${targetBranch}). Run "Save Backup to Repo" first.`,
+    };
+  }
+
+  const fetchBlobBuffer = async (sha: string): Promise<Buffer> => {
+    const bRes = await fetch(`${repoBase}/git/blobs/${encodeURIComponent(sha)}`, { headers });
+    if (!bRes.ok) {
+      throw new Error(`Failed reading backup blob ${sha} (${bRes.status})`);
+    }
+    const bJson = (await bRes.json()) as { content?: string; encoding?: string };
+    if (bJson.encoding === 'base64' && typeof bJson.content === 'string') {
+      return Buffer.from(bJson.content.replace(/\s+/g, ''), 'base64');
+    }
+    return Buffer.from(bJson.content || '', 'utf8');
+  };
+
+  let manifest: Record<string, unknown> | undefined;
+  const manifestNode = backupNodes.find((n) => n.path === '.folio-backups/MANIFEST.json');
+  if (manifestNode?.sha) {
+    try {
+      manifest = JSON.parse((await fetchBlobBuffer(manifestNode.sha)).toString('utf8')) as Record<string, unknown>;
+    } catch {
+      // Optional manifest
+    }
+  }
+
+  let threadsRestored = 0;
+  let archivedTurnsRestored = 0;
+  let filesRestored = 0;
+
+  const dbSnapshotNode = backupNodes.find((n) => n.path === '.folio-backups/db-snapshot.json');
+  const threadsNode = backupNodes.find((n) => n.path === '.folio-backups/threads.json');
+
+  if (dbSnapshotNode?.sha) {
+    const rawSnap = JSON.parse((await fetchBlobBuffer(dbSnapshotNode.sha)).toString('utf8')) as unknown;
+    const stats = importFolioDbBackupSnapshot(rawSnap);
+    threadsRestored = stats.threadsRestored;
+    archivedTurnsRestored = stats.archivedTurnsRestored;
+    filesRestored = stats.filesRestored;
+  } else if (threadsNode?.sha) {
+    const rawThreads = JSON.parse((await fetchBlobBuffer(threadsNode.sha)).toString('utf8')) as {
+      threads?: Array<Record<string, unknown>>;
+    };
+    if (Array.isArray(rawThreads.threads)) {
+      threadsRestored = upsertChatThreadsBulk(rawThreads.threads).savedCount;
+    }
+  }
+
+  let workspaceFilesRestored = 0;
+  const wsNodes = backupNodes.filter((n) => n.path?.startsWith('.folio-backups/workspaces/')).slice(0, 150);
+  for (const node of wsNodes) {
+    if (!node.path || !node.sha) continue;
+    const rest = node.path.slice('.folio-backups/workspaces/'.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0) continue;
+    const rawWsId = rest.slice(0, slashIdx);
+    const relPath = rest.slice(slashIdx + 1);
+    if (!relPath) continue;
+    try {
+      const wsId = sanitizeWorkspaceId(rawWsId);
+      const wsDir = getWorkspaceDir(wsId);
+      const destPath = resolveWorkspaceFilePath(wsDir, relPath);
+      const bytes = await fetchBlobBuffer(node.sha);
+      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+      await fs.promises.writeFile(destPath, bytes);
+      workspaceFilesRestored += 1;
+    } catch {
+      // Skip invalid path or unreadable blob
+    }
+  }
+
+  return {
+    ok: true,
+    repo: `${parsed.owner}/${parsed.repo}`,
+    branch: targetBranch,
+    manifest,
+    threadsRestored,
+    archivedTurnsRestored,
+    filesRestored,
+    workspaceFilesRestored,
+    threads: listChatThreads(120),
+  };
+}
+
+app.post('/api/github/backup-to-repo', async (req: Request, res: Response) => {
+  if (!validateSameOriginHeader(req, res)) return;
+  const token = getGitHubTokenForRequest(req);
+  if (!token) {
+    res.status(401).json({ ok: false, error: 'Connect your GitHub account first to push repo backups.' });
+    return;
+  }
+  const { repo, branch, commitMessage, threads } = req.body as {
+    repo?: string;
+    branch?: string;
+    commitMessage?: string;
+    threads?: Array<Record<string, unknown>>;
+  };
+  try {
+    const result = await backupFolioStateToGitHubRepo(token, repo, branch, commitMessage, threads);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to back up Folio state to GitHub repository.',
+    });
+  }
+});
+
+app.post('/api/github/restore-from-repo', async (req: Request, res: Response) => {
+  if (!validateSameOriginHeader(req, res)) return;
+  const token = getGitHubTokenForRequest(req);
+  const { repo, branch } = req.body as { repo?: string; branch?: string };
+  try {
+    const result = await restoreFolioStateFromGitHubRepo(token, repo, branch);
+    res.status(result.ok ? 200 : 404).json(result);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to restore Folio state from GitHub repository.',
     });
   }
 });
@@ -8146,6 +8689,38 @@ const CODESPACE_BRIDGE_ALLOWED_TOOLS = new Set([
   'workspace_read_file',
 ]);
 
+function detectCodespaceQuotaOrAccessError(
+  status: number,
+  bodyText: string
+): { exhausted: boolean; reason: string; recoveryOptions: string[] } {
+  const lower = (bodyText || '').toLowerCase();
+  const isQuotaMsg =
+    status === 402 ||
+    lower.includes('spending limit') ||
+    lower.includes('quota') ||
+    lower.includes('core hours') ||
+    lower.includes('billing') ||
+    lower.includes('allowance') ||
+    lower.includes('exceeded') ||
+    lower.includes('payment required') ||
+    lower.includes('disabled') ||
+    lower.includes('suspended');
+  if (!isQuotaMsg) {
+    return { exhausted: false, reason: bodyText, recoveryOptions: [] };
+  }
+  return {
+    exhausted: true,
+    reason:
+      `GitHub Codespace compute limit reached or suspended (HTTP ${status}: ${bodyText.slice(0, 220)}).`,
+    recoveryOptions: [
+      'Your code and .folio-backups/ (chats + SQLite snapshot + workspace files) remain safely stored inside your GitHub repository.',
+      'Free GitHub Codespace hours reset monthly (120 core-hours/month), or you can enable a spending limit in GitHub Billing.',
+      'Instant free fallback: fork or push to another GitHub account and launch a fresh Codespace from the repo .devcontainer/devcontainer.json, then run Restore from Repo.',
+      'Or deploy the repo Dockerfile directly on Cloud Run, Railway, Fly.io, or local Docker and restore .folio-backups/ from the repo.',
+    ],
+  };
+}
+
 async function dispatchToolToCodespace(
   toolName: string,
   args: Record<string, unknown>,
@@ -8168,7 +8743,19 @@ async function dispatchToolToCodespace(
       signal: AbortSignal.timeout(5000),
       headers: ghHeaders,
     });
-    if (!listRes.ok) return null;
+    if (!listRes.ok) {
+      const errTxt = await listRes.text().catch(() => '');
+      const q = detectCodespaceQuotaOrAccessError(listRes.status, errTxt);
+      if (q.exhausted) {
+        return {
+          ok: false,
+          codespaceQuotaExhausted: true,
+          error: q.reason,
+          recoveryOptions: q.recoveryOptions,
+        };
+      }
+      return null;
+    }
     const listJson = (await listRes.json()) as {
       codespaces?: Array<{
         name: string;
@@ -8185,10 +8772,24 @@ async function dispatchToolToCodespace(
 
     let state = target.state || 'Unknown';
     if (state === 'Shutdown') {
-      await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`, {
-        method: 'POST',
-        headers: ghHeaders,
-      }).catch(() => {});
+      const startRes = await fetch(
+        `https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`,
+        { method: 'POST', headers: ghHeaders }
+      ).catch(() => null);
+      if (startRes && !startRes.ok) {
+        const startErr = await startRes.text().catch(() => '');
+        const q = detectCodespaceQuotaOrAccessError(startRes.status, startErr);
+        if (q.exhausted) {
+          return {
+            ok: false,
+            codespaceName: target.name,
+            codespaceState: state,
+            codespaceQuotaExhausted: true,
+            error: q.reason,
+            recoveryOptions: q.recoveryOptions,
+          };
+        }
+      }
     }
 
     const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
@@ -8229,7 +8830,7 @@ async function dispatchToolToCodespace(
         codespaceName: target.name,
         codespaceState: state,
         codespaceUrl: `https://${target.name}-3000.app.github.dev`,
-        error: `Codespace "${target.name}" (${state}) bridge on port ${FOLIO_BRIDGE_PORT} did not respond in time. Ensure the Codespace is updated & running, or open ${target.web_url || `https://${target.name}.github.dev`}.`,
+        error: `Codespace "${target.name}" (${state}) bridge on port ${FOLIO_BRIDGE_PORT} did not respond in time. If your monthly free Codespace hours ran out, save/restore via .folio-backups/ in GitHub and spin up a fresh Codespace or Docker container.`,
       };
     }
 
@@ -9217,6 +9818,46 @@ function getChatToolDeclarations(): FunctionDeclaration[] {
           },
         },
         required: ['command'],
+      },
+    },
+    {
+      name: 'folio_repo_backup',
+      description:
+        'Commit and save a durable backup of all Folio permanent chat threads, SQLite archived memory/file metadata, and workspace files into .folio-backups/ inside your GitHub repository so nothing is lost if a Codespace or container expires.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          repo: {
+            type: Type.STRING,
+            description: 'Target GitHub repository in owner/repo format (defaults to connected repo bluxli0/Folio-._.).',
+          },
+          branch: {
+            type: Type.STRING,
+            description: 'Target branch name (defaults to repo default branch).',
+          },
+          commitMessage: {
+            type: Type.STRING,
+            description: 'Optional Git commit message for the backup.',
+          },
+        },
+      },
+    },
+    {
+      name: 'folio_repo_restore',
+      description:
+        'Restore Folio chat threads, SQLite archived memory/file index, and workspace files from the .folio-backups/ directory inside a GitHub repository.',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          repo: {
+            type: Type.STRING,
+            description: 'Source GitHub repository in owner/repo format (defaults to bluxli0/Folio-._.).',
+          },
+          branch: {
+            type: Type.STRING,
+            description: 'Source branch name (defaults to repo default branch).',
+          },
+        },
       },
     },
   ];
@@ -11788,6 +12429,24 @@ print(json.dumps({
           stderr: out.stderr,
           files: scanned.files.map((f) => f.path).slice(0, 40),
         };
+      }
+
+      case 'folio_repo_backup': {
+        if (!ctx.ghToken) {
+          return {
+            error: 'GitHub connection is required to push .folio-backups/ into your repository.',
+          };
+        }
+        const repoSpec = strArg('repo') || DEFAULT_BACKUP_REPO;
+        const branch = strArg('branch') || undefined;
+        const msg = strArg('commitMessage') || undefined;
+        return await backupFolioStateToGitHubRepo(ctx.ghToken, repoSpec, branch, msg);
+      }
+
+      case 'folio_repo_restore': {
+        const repoSpec = strArg('repo') || DEFAULT_BACKUP_REPO;
+        const branch = strArg('branch') || undefined;
+        return await restoreFolioStateFromGitHubRepo(ctx.ghToken, repoSpec, branch);
       }
 
       default:

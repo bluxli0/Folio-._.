@@ -29,15 +29,18 @@ import {
   auth,
   deleteCustomInstruction,
   deleteCustomTool,
+  deleteThreadFromFirestore,
   ensureUserProfileDoc,
   fetchUserPreferences,
   isAccountAccessAllowed,
   saveArchivedMemoryToFirestore,
   saveCustomInstruction,
   saveCustomTool,
+  saveThreadToFirestore,
   subscribeAuthUser,
   subscribeCustomInstructions,
   subscribeCustomTools,
+  subscribeUserThreads,
 } from './firebase';
 import { Sidebar } from './components/Sidebar';
 import { ChatHeader } from './components/ChatHeader';
@@ -339,6 +342,50 @@ function loadInitialThreads(): ConversationThread[] {
   return [createNewThread()];
 }
 
+function mergeNormalizedThreads(
+  current: ConversationThread[],
+  incoming: ConversationThread[],
+  streamingId: string | null,
+  deletedIds?: Set<string>
+): ConversationThread[] {
+  const now = Date.now();
+  const byId = new Map<string, ConversationThread>();
+
+  for (const t of current) {
+    if (deletedIds?.has(t.id)) continue;
+    if (t.expiresAt && t.expiresAt <= now) continue;
+    byId.set(t.id, t);
+  }
+
+  for (const rawInc of incoming) {
+    const inc = normalizeThread(rawInc as Partial<ConversationThread> & Record<string, unknown>);
+    if (deletedIds?.has(inc.id)) continue;
+    if (inc.expiresAt && inc.expiresAt <= now) continue;
+    if (streamingId && inc.id === streamingId) continue;
+
+    const existing = byId.get(inc.id);
+    if (!existing) {
+      byId.set(inc.id, inc);
+      continue;
+    }
+
+    const existingMsgs = existing.messages?.length || 0;
+    const incomingMsgs = inc.messages?.length || 0;
+    if (inc.updatedAt > existing.updatedAt || (inc.updatedAt === existing.updatedAt && incomingMsgs > existingMsgs)) {
+      byId.set(inc.id, {
+        ...existing,
+        ...inc,
+        messages: incomingMsgs > 0 ? inc.messages : existing.messages,
+      });
+    }
+  }
+
+  const all = Array.from(byId.values());
+  const nonEmpty = all.filter((t) => t.messages.length > 0 || t.title !== 'New chat');
+  const finalList = nonEmpty.length > 0 ? nonEmpty : all;
+  return finalList.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 export default function App() {
   const [threads, setThreads] = useState<ConversationThread[]>(loadInitialThreads);
   const [activeThreadId, setActiveThreadId] = useState<string>(() => {
@@ -425,6 +472,10 @@ export default function App() {
   const abortControllerRef = useRef<AbortController | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
+  const lastSyncedThreadsRef = useRef<Map<string, string>>(new Map());
+  const deletedThreadIdsRef = useRef<Set<string>>(new Set());
+  const streamingThreadIdRef = useRef<string | null>(null);
+  streamingThreadIdRef.current = streamingThreadId;
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) || threads[0],
@@ -444,19 +495,50 @@ export default function App() {
     }
   }, [fontPreset]);
 
+  // Hydrate persistent chat threads from server SQLite on boot (survives origin changes & localStorage clears)
+  useEffect(() => {
+    let cancelled = false;
+    void fetch('/api/db/threads')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { ok?: boolean; threads?: Array<Partial<ConversationThread> & Record<string, unknown>> } | null) => {
+        if (cancelled || !json?.ok || !Array.isArray(json.threads) || json.threads.length === 0) return;
+        const normalized = json.threads.map((raw) => normalizeThread(raw));
+        setThreads((prev) => {
+          const merged = mergeNormalizedThreads(prev, normalized, streamingThreadIdRef.current, deletedThreadIdsRef.current);
+          if (merged.length > 0) {
+            setActiveThreadId((currId) => {
+              const currThread = prev.find((t) => t.id === currId);
+              if (!currThread || (currThread.messages.length === 0 && currThread.title === 'New chat')) {
+                return merged[0].id;
+              }
+              return merged.some((t) => t.id === currId) ? currId : merged[0].id;
+            });
+          }
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Firebase Auth & Firestore realtime sync (fallback to localStorage when signed out)
   useEffect(() => {
     let unsubInst: (() => void) | null = null;
     let unsubTools: (() => void) | null = null;
+    let unsubThreads: (() => void) | null = null;
 
     const unsubAuth = subscribeAuthUser((user) => {
       setAuthUser(user);
       unsubInst?.();
       unsubTools?.();
+      unsubThreads?.();
       unsubInst = null;
       unsubTools = null;
+      unsubThreads = null;
 
-      if (user && user.emailVerified) {
+      if (user && isAccountAccessAllowed(user)) {
         void ensureUserProfileDoc(user).catch(() => {});
         void fetchUserPreferences(user.uid)
           .then((prefs) => {
@@ -478,6 +560,34 @@ export default function App() {
           (items) => setCustomTools(items),
           () => {}
         );
+        unsubThreads = subscribeUserThreads(
+          user.uid,
+          (remoteItems) => {
+            if (!Array.isArray(remoteItems) || remoteItems.length === 0) return;
+            const normalized = remoteItems.map((raw) =>
+              normalizeThread(raw as Partial<ConversationThread> & Record<string, unknown>)
+            );
+            setThreads((prev) => {
+              const merged = mergeNormalizedThreads(
+                prev,
+                normalized,
+                streamingThreadIdRef.current,
+                deletedThreadIdsRef.current
+              );
+              if (merged.length > 0) {
+                setActiveThreadId((currId) => {
+                  const currThread = prev.find((t) => t.id === currId);
+                  if (!currThread || (currThread.messages.length === 0 && currThread.title === 'New chat')) {
+                    return merged[0].id;
+                  }
+                  return merged.some((t) => t.id === currId) ? currId : merged[0].id;
+                });
+              }
+              return merged;
+            });
+          },
+          () => {}
+        );
       } else {
         try {
           const rawInst = localStorage.getItem(LOCAL_INSTRUCTIONS_KEY);
@@ -494,6 +604,7 @@ export default function App() {
       unsubAuth();
       unsubInst?.();
       unsubTools?.();
+      unsubThreads?.();
     };
   }, []);
 
@@ -570,6 +681,39 @@ export default function App() {
       }
     }
   }, [threads]);
+
+  // Debounced durable sync to server SQLite & Firestore cloud (for non-incognito, non-session-only threads)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const dirty: ConversationThread[] = [];
+      for (const t of threads) {
+        if (t.incognito || t.retention === 'session') continue;
+        if (streamingThreadIdRef.current === t.id) continue;
+        if (t.messages.length === 0 && t.title === 'New chat') continue;
+
+        const sig = `${t.updatedAt}:${t.messages.length}:${t.title}:${t.groupName || ''}:${t.retention || ''}`;
+        if (lastSyncedThreadsRef.current.get(t.id) === sig) continue;
+        lastSyncedThreadsRef.current.set(t.id, sig);
+        dirty.push(t);
+      }
+
+      if (dirty.length === 0) return;
+
+      void fetch('/api/db/threads', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ threads: dirty }),
+      }).catch(() => {});
+
+      if (authUser && isAccountAccessAllowed(authUser)) {
+        for (const t of dirty.slice(0, 10)) {
+          void saveThreadToFirestore(authUser.uid, t).catch(() => {});
+        }
+      }
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [threads, authUser, streamingThreadId]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -1643,6 +1787,13 @@ export default function App() {
       if (streamingThreadId === id) {
         abortControllerRef.current?.abort();
       }
+      deletedThreadIdsRef.current.add(id);
+      lastSyncedThreadsRef.current.delete(id);
+      void fetch(`/api/db/threads/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+      if (authUser && isAccountAccessAllowed(authUser)) {
+        void deleteThreadFromFirestore(authUser.uid, id).catch(() => {});
+      }
+
       setThreads((prev) => {
         const remaining = prev.filter((t) => t.id !== id);
         if (remaining.length === 0) {
@@ -1656,7 +1807,7 @@ export default function App() {
         return remaining;
       });
     },
-    [activeThreadId, streamingThreadId]
+    [activeThreadId, streamingThreadId, authUser]
   );
 
   const handleExportMarkdown = useCallback(() => {
@@ -2560,6 +2711,18 @@ export default function App() {
         onClose={() => setDocsOpen(false)}
         onSelectPrompt={(prompt) => {
           handleSendMessage(prompt, []);
+        }}
+        threads={threads}
+        onThreadsRestored={(restoredRaw) => {
+          const normalized = restoredRaw.map((r) => normalizeThread(r));
+          if (normalized.length === 0) return;
+          setThreads((prev) => {
+            const merged = mergeNormalizedThreads(prev, normalized, streamingThreadIdRef.current);
+            if (merged.length > 0) {
+              setActiveThreadId(merged[0].id);
+            }
+            return merged;
+          });
         }}
       />
 
