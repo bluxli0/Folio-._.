@@ -1606,7 +1606,7 @@ async function dispatchNeo4ToCodespace(
 
     const neoRes = await fetch(`${bridgeBaseUrl}/neo4`, {
       method: 'POST',
-      signal: AbortSignal.timeout(90_000),
+      signal: AbortSignal.timeout(155_000),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${bridgeToken}`,
@@ -13161,12 +13161,101 @@ async function installLocalLlmTier(requestedTierRaw: unknown): Promise<{
     actions.push(`${spec.label} already present`);
   }
 
+  const warmStatus = await ensureWarmLlamaServer(modelPath);
+  if (warmStatus) {
+    actions.push(warmStatus);
+  }
+
   return {
     ok: true,
     actions,
     tier: resolvedTier,
     modelName: spec.filename,
   };
+}
+
+let activeWarmLlamaModel: string | null = null;
+
+async function ensureWarmLlamaServer(preferredModelPath?: string): Promise<string | null> {
+  const mem = getMemInfoStats();
+  if (process.env.CODESPACES !== 'true' && mem.totalRamMb < 6000) {
+    return null;
+  }
+  const srvBin = [path.join(FOLIO_BIN_DIR, 'llama-server'), '/usr/local/bin/llama-server'].find((p) =>
+    fs.existsSync(p)
+  );
+  if (!srvBin) return null;
+
+  const modelsDir = path.resolve(__dirname, '.folio-data', 'models');
+  let targetModel = preferredModelPath;
+  if (!targetModel && fs.existsSync(modelsDir)) {
+    const order = [
+      NEO4_TIER_SPECS['3b'].filename,
+      NEO4_TIER_SPECS['3b-coder'].filename,
+      NEO4_TIER_SPECS['1.5b'].filename,
+      NEO4_TIER_SPECS['coder-1.5b'].filename,
+      NEO4_TIER_SPECS['0.5b'].filename,
+    ];
+    for (const f of order) {
+      const p = path.join(modelsDir, f);
+      if (fs.existsSync(p)) {
+        targetModel = p;
+        break;
+      }
+    }
+  }
+  if (!targetModel || !fs.existsSync(targetModel)) return null;
+
+  try {
+    const curModels = await fetch('http://127.0.0.1:8089/v1/models', {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (curModels.ok) {
+      const mj = (await curModels.json()) as { data?: Array<{ id?: string }> };
+      const loadedIds = (mj.data || []).map((m) => String(m.id || '').toLowerCase()).join(' ');
+      if (loadedIds.includes(path.basename(targetModel).toLowerCase()) || activeWarmLlamaModel === targetModel) {
+        return `warm llama-server active (${path.basename(targetModel)})`;
+      }
+      // Switch loaded model by stopping old daemon
+      await new Promise<void>((resolve) => {
+        const kp = spawn('pkill', ['-f', 'llama-server.*8089'], { stdio: 'ignore' });
+        kp.on('close', () => resolve());
+        kp.on('error', () => resolve());
+      });
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  } catch {
+    // Server not yet listening
+  }
+
+  if (mem.freeRamMb > 0 && mem.freeRamMb < 2200) return null;
+
+  const threads = String(Math.max(2, Math.min(os.cpus().length, 6)));
+  const child = spawn(
+    srvBin,
+    ['-m', targetModel, '--host', '127.0.0.1', '--port', '8089', '-c', '3072', '-t', threads, '--no-warmup'],
+    {
+      cwd: __dirname,
+      detached: true,
+      stdio: 'ignore',
+    }
+  );
+  child.unref();
+  activeWarmLlamaModel = targetModel;
+
+  const dl = Date.now() + 20_000;
+  while (Date.now() < dl) {
+    try {
+      const h = await fetch('http://127.0.0.1:8089/health', { signal: AbortSignal.timeout(1500) });
+      if (h.ok) {
+        return `warm llama-server ready (${path.basename(targetModel)})`;
+      }
+    } catch {
+      // Loading weights into RAM
+    }
+    await new Promise((r) => setTimeout(r, 800));
+  }
+  return `warm llama-server starting (${path.basename(targetModel)})`;
 }
 
 app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
@@ -13566,6 +13655,12 @@ function startCodespaceBridgeServer() {
     }
     try {
       const payload = (req.body || {}) as Record<string, unknown>;
+      const reqTier = sanitizeNeoTier(payload.neoTier ?? payload.neo_tier);
+      const specModel =
+        reqTier !== 'auto'
+          ? path.resolve(__dirname, '.folio-data', 'models', NEO4_TIER_SPECS[reqTier].filename)
+          : undefined;
+      await ensureWarmLlamaServer(specModel && fs.existsSync(specModel) ? specModel : undefined).catch(() => null);
       const result = await runNeo4LocalPython(payload);
       res.status(result.ok ? 200 : 500).json(result);
     } catch (err) {

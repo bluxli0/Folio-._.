@@ -2750,11 +2750,27 @@ def _try_warm_llama_server(
     chat_messages: List[Dict[str, str]],
     max_tokens: int,
     temperature: float,
+    requested_tier: str = "auto",
 ) -> Optional[Tuple[str, str]]:
     """Use a warm local llama-server daemon (port 8089 or FOLIO_LLAMA_SERVER_URL) to eliminate cold GGUF load latency."""
     server_url = os.environ.get("FOLIO_LLAMA_SERVER_URL", "http://127.0.0.1:8089/v1/chat/completions").strip()
     if not server_url:
         return None
+    tier_req = (requested_tier or "auto").strip().lower()
+    if tier_req not in ("", "auto"):
+        try:
+            models_url = server_url.rsplit("/chat/completions", 1)[0] + "/models"
+            with urllib.request.urlopen(urllib.request.Request(models_url), timeout=1.5) as mr:
+                mj = json.loads(mr.read().decode("utf-8"))
+            ids = " ".join(str(m.get("id") or "").lower() for m in (mj.get("data") or []))
+            expected_file = next(
+                (s["filename"].lower() for s in NEO4_MODEL_CATALOG if s["tier"] == tier_req),
+                "",
+            )
+            if expected_file and expected_file not in ids and tier_req not in ids:
+                return None
+        except Exception:
+            return None
     payload = {
         "model": "local-gguf",
         "messages": chat_messages,
@@ -2770,7 +2786,7 @@ def _try_warm_llama_server(
             headers={"Content-Type": "application/json", "User-Agent": "Folio-Neo4/4.5"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=110) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         choices = data.get("choices") or []
         content = str(((choices[0].get("message") or {}).get("content") if choices else "") or "").strip()
@@ -2788,21 +2804,25 @@ def _build_neo_system_prompt(
     attachment_context: str = "",
     workspace_context: str = "",
     rag_char_limit: int = 500,
+    compact: bool = False,
 ) -> str:
-    context_block = "\n".join(f"- {c[:rag_char_limit]}" for c in rag_chunks[:5] if c and c.strip())
+    max_chunks = 3 if compact else 5
+    context_block = "\n".join(f"- {c[:rag_char_limit]}" for c in rag_chunks[:max_chunks] if c and c.strip())
     sys_parts = [
-        "You are Neo 4.5, a sharp, pragmatic, conversational AI engineer inside Folio Studio.",
-        "Respond directly with accurate, concrete, actionable answers—never emit dry raw bullets or invent APIs outside the context.",
-        "Folio capabilities: EVO 3D (`evo` fenced JSON with `format: \"evo/v1\"`, 33 geometries like klein, mobius, torusKnot, metaball, gear, helix, terrain, ikJoint, FABRIK `ikChains`, modifiers, constraints, `pathFollow`, `softBody`, `forceFields`, `triggers`); Stop Motion v3 (`stopmotion` JSON with `format: \"stopmotion/v3\"`, layers, keyframes, math audio); Pixel Engine v3 (`pixelart` JSON up to 512x512); Hybrid (`liquidmotion`); Three.js Studio (`threejs`); Engine Datasets (`npm run folio -- kb train-datasets`); Codespace 8 GB compute bridge (Blender 3.6, Godot 4.3, CMake, Kotlin, Rust, Playwright, 3B Neo 4).",
+        "You are Neo 4.5, a sharp, pragmatic AI engineer inside Folio Studio. Answer directly with accurate, runnable answers.",
     ]
-    if system_instruction:
-        sys_parts.append(system_instruction[:600])
+    if not compact:
+        sys_parts.append(
+            "Folio capabilities: EVO 3D (`evo` fenced JSON with `format: \"evo/v1\"`, 33 geometries like klein, mobius, torusKnot, metaball, gear, helix, terrain, ikJoint, FABRIK `ikChains`, modifiers, constraints, `pathFollow`, `softBody`, `forceFields`, `triggers`); Stop Motion v3 (`stopmotion` JSON with `format: \"stopmotion/v3\"`, layers, keyframes, math audio); Pixel Engine v3 (`pixelart` JSON up to 512x512); Hybrid (`liquidmotion`); Three.js Studio (`threejs`); Engine Datasets (`npm run folio -- kb train-datasets`); Codespace 8 GB compute bridge (Blender 3.6, Godot 4.3, CMake, Kotlin, Rust, Playwright, 3B Neo 4)."
+        )
+    if system_instruction and not compact:
+        sys_parts.append(system_instruction[:500])
     if workspace_context:
-        sys_parts.append(f"Active workspace files:\n{workspace_context[:650]}")
+        sys_parts.append(f"Workspace files: {workspace_context[:350 if compact else 650]}")
     if attachment_context:
-        sys_parts.append(f"Attached user context:\n{attachment_context[:1400]}")
+        sys_parts.append(f"Attached context:\n{attachment_context[:700 if compact else 1400]}")
     if context_block:
-        sys_parts.append(f"Authoritative local RAG facts (use naturally without quoting headers):\n{context_block}")
+        sys_parts.append(f"Local KB facts:\n{context_block}")
     return "\n\n".join(sys_parts)
 
 
@@ -2909,7 +2929,8 @@ def _try_tiny_local_llm(
         system_instruction=system_instruction,
         attachment_context=attachment_context,
         workspace_context=workspace_context,
-        rag_char_limit=460,
+        rag_char_limit=240,
+        compact=True,
     )
     chat_messages: List[Dict[str, str]] = [{"role": "system", "content": sys_msg}]
     for hm in (history_msgs or [])[-8:]:
@@ -2919,11 +2940,15 @@ def _try_tiny_local_llm(
             chat_messages.append({"role": role, "content": txt})
     chat_messages.append({"role": "user", "content": user_text})
 
-    # Fast path: warm llama-server when running locally (avoids cold weight load)
-    if (requested_tier or "auto").lower() == "auto":
-        warm_res = _try_warm_llama_server(chat_messages, max_tokens=max_tokens, temperature=temperature)
-        if warm_res:
-            return warm_res
+    # Fast path: warm llama-server when loaded model matches requested tier (avoids cold weight load)
+    warm_res = _try_warm_llama_server(
+        chat_messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        requested_tier=requested_tier,
+    )
+    if warm_res:
+        return warm_res
 
     llama_bin, gguf_path = _discover_tiny_llm(
         free_mb=free_mb,
@@ -2949,7 +2974,7 @@ def _try_tiny_local_llm(
     if llama_bin and gguf_path:
         model_label = os.path.basename(gguf_path)
         threads = str(max(2, min(os.cpu_count() or 2, 6)))
-        ctx_size = "4096" if (free_mb <= 0 or free_mb >= 1800) else "2048"
+        ctx_size = "3072" if (free_mb <= 0 or free_mb >= 1800) else "2048"
         try:
             is_completion = os.path.basename(llama_bin).startswith("llama-completion")
             cmd = [
@@ -2985,7 +3010,7 @@ def _try_tiny_local_llm(
                 stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
-                timeout=85,
+                timeout=140,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 cleaned = re.sub(r"(\[end of text\]|<\|im_end\|>|<\|endoftext\|>|<think>[\s\S]*?</think>)", "", proc.stdout).strip()
