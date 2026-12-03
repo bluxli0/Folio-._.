@@ -2809,7 +2809,7 @@ def _build_neo_system_prompt(
     max_chunks = 3 if compact else 5
     context_block = "\n".join(f"- {c[:rag_char_limit]}" for c in rag_chunks[:max_chunks] if c and c.strip())
     sys_parts = [
-        "You are Neo 4.5, a sharp, pragmatic AI engineer inside Folio Studio. Answer directly with accurate, runnable answers.",
+        "You are Neo 4.5, a sharp, pragmatic AI engineer inside Folio Studio. Answer the user's latest message directly with accurate, runnable answers. Ignore Local KB facts unless clearly relevant to the question.",
     ]
     if not compact:
         sys_parts.append(
@@ -3087,7 +3087,7 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
     attachment_chunks: List[str] = []
     for msg in reversed(messages):
         if msg.get("role") == "user":
-            user_text = str(msg.get("text") or "").strip()
+            user_text = str(msg.get("text") or msg.get("content") or "").strip()
             for att in msg.get("attachments") or []:
                 att_name = str(att.get("name") or "attachment")
                 att_mime = str(att.get("mimeType") or "")
@@ -3096,6 +3096,8 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                 if txt_c:
                     attachment_chunks.append(f"[{att_name} ({att_mime})]:\n{txt_c[:900]}")
             break
+    if not user_text:
+        user_text = str(payload.get("prompt") or "").strip()
 
     workspace_files = payload.get("workspaceFiles") or []
     workspace_context = ""
@@ -3105,7 +3107,7 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     history_msgs: List[Dict[str, str]] = []
     for msg in messages[:-1]:
-        t = str(msg.get("text") or "").strip()
+        t = str(msg.get("text") or msg.get("content") or "").strip()
         if t:
             history_msgs.append({"role": str(msg.get("role") or "user"), "text": t})
         if 8 <= len(t) <= 300 and msg.get("role") == "user":
@@ -3434,8 +3436,12 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                     retrieved or [],
                     history_msgs=history_msgs,
                     system_instruction=system_instruction,
-                    max_tokens=200,
+                    max_tokens=llm_max_tokens,
                     temperature=0.35,
+                    requested_tier=requested_tier,
+                    prefer_coder=is_coding_prompt,
+                    attachment_context=attachment_context,
+                    workspace_context=workspace_context,
                 )
                 if neo_mode != "rule"
                 else None

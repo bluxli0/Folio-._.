@@ -1558,13 +1558,17 @@ async function dispatchNeo4ToCodespace(
   if (!bridgeToken) return null;
 
   try {
-    const list = await resolveChatGitHubCodespaces(ghToken);
-    const target =
+    let list = await resolveChatGitHubCodespaces(ghToken, autoWake);
+    let target =
       list.find((c) => c.repo.toLowerCase().includes('folio')) ||
       list[0];
-    if (!target || !/^[a-zA-Z0-9-]{3,80}$/.test(target.name)) return null;
+    if (!target || !/^[a-zA-Z0-9-]{3,80}$/.test(target.name)) {
+      console.warn('[Neo4 offload] No Codespace found for GitHub account.');
+      return null;
+    }
 
     if (target.state !== 'Available' && !autoWake) {
+      console.warn(`[Neo4 offload] Codespace ${target.name} state is ${target.state} (autoWake=false).`);
       return null;
     }
 
@@ -1581,12 +1585,13 @@ async function dispatchNeo4ToCodespace(
     }
 
     const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
-    const deadline = Date.now() + (autoWake && target.state !== 'Available' ? 35_000 : 4_500);
+    const deadline = Date.now() + (autoWake && target.state !== 'Available' ? 40_000 : 12_000);
     let ready = false;
+    let lastHealthErr = '';
     while (Date.now() < deadline) {
       try {
         const h = await fetch(`${bridgeBaseUrl}/health`, {
-          signal: AbortSignal.timeout(3000),
+          signal: AbortSignal.timeout(5500),
           headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
         });
         if (h.ok) {
@@ -1595,14 +1600,19 @@ async function dispatchNeo4ToCodespace(
             ready = true;
             break;
           }
+          lastHealthErr = 'unexpected /health payload';
+        } else {
+          lastHealthErr = `HTTP ${h.status}`;
         }
-      } catch {
-        // Tunnel warming up or offline
+      } catch (err) {
+        lastHealthErr = err instanceof Error ? err.message : 'health timeout';
       }
-      if (!autoWake) break;
-      await new Promise((r) => setTimeout(r, 2500));
+      await new Promise((r) => setTimeout(r, 1500));
     }
-    if (!ready) return null;
+    if (!ready) {
+      console.warn(`[Neo4 offload] Bridge health check failed for ${target.name}: ${lastHealthErr}`);
+      return null;
+    }
 
     const neoRes = await fetch(`${bridgeBaseUrl}/neo4`, {
       method: 'POST',
@@ -1614,7 +1624,10 @@ async function dispatchNeo4ToCodespace(
       },
       body: JSON.stringify(payload),
     });
-    if (!neoRes.ok) return null;
+    if (!neoRes.ok) {
+      console.warn(`[Neo4 offload] Bridge /neo4 returned HTTP ${neoRes.status} on ${target.name}.`);
+      return null;
+    }
     const data = (await neoRes.json()) as {
       ok?: boolean;
       thoughts?: string;
@@ -1622,7 +1635,10 @@ async function dispatchNeo4ToCodespace(
       audit?: unknown;
       engineMeta?: Record<string, unknown>;
     };
-    if (!data?.ok || !data.text) return null;
+    if (!data?.ok || !data.text) {
+      console.warn(`[Neo4 offload] Bridge /neo4 returned empty/failed body on ${target.name}.`);
+      return null;
+    }
     return {
       ok: true,
       codespaceName: target.name,
@@ -1634,7 +1650,8 @@ async function dispatchNeo4ToCodespace(
         host: `Codespace (${target.name})`,
       },
     };
-  } catch {
+  } catch (err) {
+    console.warn('[Neo4 offload] Unexpected error:', err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -8917,18 +8934,19 @@ const chatGitHubCodespacesCache = new Map<
 >();
 
 async function resolveChatGitHubCodespaces(
-  token: string | null
+  token: string | null,
+  bypassCache = false
 ): Promise<ChatGitHubCodespaceSummary[]> {
   if (!token) return [];
   const cacheKey = crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
-  const cached = chatGitHubCodespacesCache.get(cacheKey);
+  const cached = !bypassCache ? chatGitHubCodespacesCache.get(cacheKey) : undefined;
   if (cached && cached.expiresAt > Date.now()) {
     return cached.codespaces;
   }
 
   try {
     const ghRes = await fetch('https://api.github.com/user/codespaces', {
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(6500),
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
@@ -8937,7 +8955,8 @@ async function resolveChatGitHubCodespaces(
       },
     });
     if (!ghRes.ok) {
-      chatGitHubCodespacesCache.set(cacheKey, { codespaces: [], expiresAt: Date.now() + 20_000 });
+      console.warn(`[Codespaces] GitHub API returned HTTP ${ghRes.status}`);
+      chatGitHubCodespacesCache.set(cacheKey, { codespaces: [], expiresAt: Date.now() + 10_000 });
       return [];
     }
     const data = (await ghRes.json()) as {
@@ -13175,87 +13194,109 @@ async function installLocalLlmTier(requestedTierRaw: unknown): Promise<{
 }
 
 let activeWarmLlamaModel: string | null = null;
+let warmLlamaInitPromise: Promise<string | null> | null = null;
 
 async function ensureWarmLlamaServer(preferredModelPath?: string): Promise<string | null> {
-  const mem = getMemInfoStats();
-  if (process.env.CODESPACES !== 'true' && mem.totalRamMb < 6000) {
-    return null;
+  if (warmLlamaInitPromise) {
+    return warmLlamaInitPromise;
   }
-  const srvBin = [path.join(FOLIO_BIN_DIR, 'llama-server'), '/usr/local/bin/llama-server'].find((p) =>
-    fs.existsSync(p)
-  );
-  if (!srvBin) return null;
+  const run = async (): Promise<string | null> => {
+    const mem = getMemInfoStats();
+    if (process.env.CODESPACES !== 'true' && mem.totalRamMb < 6000) {
+      return null;
+    }
+    const srvBin = [path.join(FOLIO_BIN_DIR, 'llama-server'), '/usr/local/bin/llama-server'].find((p) =>
+      fs.existsSync(p)
+    );
+    if (!srvBin) return null;
 
-  const modelsDir = path.resolve(__dirname, '.folio-data', 'models');
-  let targetModel = preferredModelPath;
-  if (!targetModel && fs.existsSync(modelsDir)) {
-    const order = [
-      NEO4_TIER_SPECS['3b'].filename,
-      NEO4_TIER_SPECS['3b-coder'].filename,
-      NEO4_TIER_SPECS['1.5b'].filename,
-      NEO4_TIER_SPECS['coder-1.5b'].filename,
-      NEO4_TIER_SPECS['0.5b'].filename,
-    ];
-    for (const f of order) {
-      const p = path.join(modelsDir, f);
-      if (fs.existsSync(p)) {
-        targetModel = p;
-        break;
+    const modelsDir = path.resolve(__dirname, '.folio-data', 'models');
+    let targetModel = preferredModelPath;
+    if (!targetModel && fs.existsSync(modelsDir)) {
+      const order = [
+        NEO4_TIER_SPECS['3b'].filename,
+        NEO4_TIER_SPECS['3b-coder'].filename,
+        NEO4_TIER_SPECS['1.5b'].filename,
+        NEO4_TIER_SPECS['coder-1.5b'].filename,
+        NEO4_TIER_SPECS['0.5b'].filename,
+      ];
+      for (const f of order) {
+        const p = path.join(modelsDir, f);
+        if (fs.existsSync(p)) {
+          targetModel = p;
+          break;
+        }
       }
     }
-  }
-  if (!targetModel || !fs.existsSync(targetModel)) return null;
+    if (!targetModel || !fs.existsSync(targetModel)) return null;
 
-  try {
-    const curModels = await fetch('http://127.0.0.1:8089/v1/models', {
-      signal: AbortSignal.timeout(1500),
-    });
-    if (curModels.ok) {
-      const mj = (await curModels.json()) as { data?: Array<{ id?: string }> };
-      const loadedIds = (mj.data || []).map((m) => String(m.id || '').toLowerCase()).join(' ');
-      if (loadedIds.includes(path.basename(targetModel).toLowerCase()) || activeWarmLlamaModel === targetModel) {
-        return `warm llama-server active (${path.basename(targetModel)})`;
-      }
-      // Switch loaded model by stopping old daemon
-      await new Promise<void>((resolve) => {
-        const kp = spawn('pkill', ['-f', 'llama-server.*8089'], { stdio: 'ignore' });
-        kp.on('close', () => resolve());
-        kp.on('error', () => resolve());
-      });
-      await new Promise((r) => setTimeout(r, 700));
-    }
-  } catch {
-    // Server not yet listening
-  }
-
-  if (mem.freeRamMb > 0 && mem.freeRamMb < 2200) return null;
-
-  const threads = String(Math.max(2, Math.min(os.cpus().length, 6)));
-  const child = spawn(
-    srvBin,
-    ['-m', targetModel, '--host', '127.0.0.1', '--port', '8089', '-c', '3072', '-t', threads, '--no-warmup'],
-    {
-      cwd: __dirname,
-      detached: true,
-      stdio: 'ignore',
-    }
-  );
-  child.unref();
-  activeWarmLlamaModel = targetModel;
-
-  const dl = Date.now() + 20_000;
-  while (Date.now() < dl) {
     try {
-      const h = await fetch('http://127.0.0.1:8089/health', { signal: AbortSignal.timeout(1500) });
-      if (h.ok) {
-        return `warm llama-server ready (${path.basename(targetModel)})`;
+      const curHealth = await fetch('http://127.0.0.1:8089/health', {
+        signal: AbortSignal.timeout(2500),
+      });
+      if (curHealth.status === 503 && activeWarmLlamaModel === targetModel) {
+        // Already loading weights; wait for health instead of spawning duplicate daemon
+        const waitDl = Date.now() + 18_000;
+        while (Date.now() < waitDl) {
+          await new Promise((r) => setTimeout(r, 800));
+          const nh = await fetch('http://127.0.0.1:8089/health', { signal: AbortSignal.timeout(2000) }).catch(() => null);
+          if (nh?.ok) return `warm llama-server ready (${path.basename(targetModel)})`;
+        }
+      }
+      const curModels = await fetch('http://127.0.0.1:8089/v1/models', {
+        signal: AbortSignal.timeout(2500),
+      });
+      if (curModels.ok) {
+        const mj = (await curModels.json()) as { data?: Array<{ id?: string }> };
+        const loadedIds = (mj.data || []).map((m) => String(m.id || '').toLowerCase()).join(' ');
+        if (loadedIds.includes(path.basename(targetModel).toLowerCase()) || activeWarmLlamaModel === targetModel) {
+          return `warm llama-server active (${path.basename(targetModel)})`;
+        }
+        // Switch loaded model by stopping old daemon
+        await new Promise<void>((resolve) => {
+          const kp = spawn('pkill', ['-f', 'llama-server.*8089'], { stdio: 'ignore' });
+          kp.on('close', () => resolve());
+          kp.on('error', () => resolve());
+        });
+        await new Promise((r) => setTimeout(r, 700));
       }
     } catch {
-      // Loading weights into RAM
+      // Server not yet listening
     }
-    await new Promise((r) => setTimeout(r, 800));
-  }
-  return `warm llama-server starting (${path.basename(targetModel)})`;
+
+    if (mem.freeRamMb > 0 && mem.freeRamMb < 2200) return null;
+
+    const threads = String(Math.max(2, Math.min(os.cpus().length, 6)));
+    const child = spawn(
+      srvBin,
+      ['-m', targetModel, '--host', '127.0.0.1', '--port', '8089', '-c', '3072', '-t', threads, '--no-warmup'],
+      {
+        cwd: __dirname,
+        detached: true,
+        stdio: 'ignore',
+      }
+    );
+    child.unref();
+    activeWarmLlamaModel = targetModel;
+
+    const dl = Date.now() + 20_000;
+    while (Date.now() < dl) {
+      try {
+        const h = await fetch('http://127.0.0.1:8089/health', { signal: AbortSignal.timeout(1500) });
+        if (h.ok) {
+          return `warm llama-server ready (${path.basename(targetModel)})`;
+        }
+      } catch {
+        // Loading weights into RAM
+      }
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    return `warm llama-server starting (${path.basename(targetModel)})`;
+  };
+  warmLlamaInitPromise = run().finally(() => {
+    warmLlamaInitPromise = null;
+  });
+  return warmLlamaInitPromise;
 }
 
 app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
