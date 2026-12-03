@@ -13176,11 +13176,10 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
 
     if (requestedTarget === 'codespace' && process.env.CODESPACES !== 'true') {
       const ghToken = getGitHubTokenForRequest(req);
-      const bridgeToken = getOrCreateBridgeToken(false);
-      if (!ghToken || !bridgeToken) {
+      if (!ghToken) {
         res.status(400).json({
           ok: false,
-          error: 'Sign in with GitHub and ensure FOLIO_BRIDGE_TOKEN is synced to upgrade Neo 4 inside the Codespace.',
+          error: 'Sign in with GitHub first to upgrade Neo 4 inside your Codespace.',
         });
         return;
       }
@@ -13190,7 +13189,34 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
         res.status(404).json({ ok: false, error: 'No Folio GitHub Codespace found.' });
         return;
       }
-      if (target.state === 'Shutdown') {
+
+      let bridgeToken = getOrCreateBridgeToken(false);
+      if (!bridgeToken) {
+        bridgeToken = getOrCreateBridgeToken(true);
+        if (bridgeToken && target.repo.includes('/')) {
+          const [owner, repoName] = target.repo.split('/');
+          await syncEncryptedRepoCodespaceSecret(ghToken, owner, repoName, 'FOLIO_BRIDGE_TOKEN', bridgeToken).catch(() => null);
+          if (target.state === 'Available') {
+            await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/stop`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${ghToken}`,
+                Accept: 'application/vnd.github+json',
+                'User-Agent': 'Folio-Studio',
+                'X-GitHub-Api-Version': '2022-11-28',
+              },
+            }).catch(() => null);
+            await new Promise((r) => setTimeout(r, 2500));
+            target.state = 'Shutdown';
+          }
+        }
+      }
+      if (!bridgeToken) {
+        res.status(400).json({ ok: false, error: 'Could not provision FOLIO_BRIDGE_TOKEN.' });
+        return;
+      }
+
+      if (target.state !== 'Available') {
         await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`, {
           method: 'POST',
           headers: {
@@ -13201,41 +13227,81 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
           },
         }).catch(() => null);
       }
+
       const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
-      const deadline = Date.now() + 55_000;
-      let ready = false;
-      while (Date.now() < deadline) {
-        try {
-          const h = await fetch(`${bridgeBaseUrl}/health`, {
-            signal: AbortSignal.timeout(3500),
-            headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
-          });
-          if (h.ok) {
-            ready = true;
-            break;
+      const waitBridgeReady = async (timeoutMs: number): Promise<boolean> => {
+        const dl = Date.now() + timeoutMs;
+        while (Date.now() < dl) {
+          try {
+            const h = await fetch(`${bridgeBaseUrl}/health`, {
+              signal: AbortSignal.timeout(3500),
+              headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
+            });
+            if (h.ok) {
+              const hj = (await h.json()) as { ok?: boolean; bridge?: boolean };
+              if (hj.ok && hj.bridge) return true;
+            }
+          } catch {
+            // warming
           }
-        } catch {
-          // warming
+          await new Promise((r) => setTimeout(r, 2500));
         }
-        await new Promise((r) => setTimeout(r, 2500));
-      }
+        return false;
+      };
+
+      const ready = await waitBridgeReady(75_000);
       if (!ready) {
         res.status(504).json({ ok: false, error: `Codespace ${target.name} bridge did not wake in time.` });
         return;
       }
-      const csRestore = await fetch(`${bridgeBaseUrl}/restore-llm`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(240_000),
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${bridgeToken}`,
-          'X-Tunnel-Skip-AntiPhishing-Page': '1',
-        },
-        body: JSON.stringify({ tier: body.tier || '3b' }),
-      });
-      const csJson = (await csRestore.json()) as Record<string, unknown>;
+
+      const callCsRestore = () =>
+        fetch(`${bridgeBaseUrl}/restore-llm`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(240_000),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${bridgeToken}`,
+            'X-Tunnel-Skip-AntiPhishing-Page': '1',
+          },
+          body: JSON.stringify({ tier: body.tier || '3b' }),
+        });
+
+      let csRestore = await callCsRestore();
+      if (csRestore.status === 404) {
+        // Older Codespace commit lacks /restore-llm: pull main & restart server via /exec, then retry
+        await fetch(`${bridgeBaseUrl}/exec`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(30_000),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${bridgeToken}`,
+            'X-Tunnel-Skip-AntiPhishing-Page': '1',
+          },
+          body: JSON.stringify({
+            toolName: 'codespace_exec',
+            workspaceId: 'folio-sandbox-1',
+            args: {
+              command:
+                'REPO_DIR=$(ls -d /workspaces/* 2>/dev/null | head -n1); ' +
+                'if [ -n "$REPO_DIR" ]; then cd "$REPO_DIR" && git fetch origin main && git reset --hard origin/main && ' +
+                '(pkill -f "tsx server\\\\.ts" || true) && sleep 1 && ' +
+                '(setsid -f npm run dev </dev/null >/tmp/folio-dev.log 2>&1 || nohup npm run dev </dev/null >/tmp/folio-dev.log 2>&1 &); fi',
+            },
+          }),
+        }).catch(() => null);
+        await new Promise((r) => setTimeout(r, 4000));
+        await waitBridgeReady(30_000);
+        csRestore = await callCsRestore();
+      }
+
+      const csJson = (await csRestore.json().catch(() => ({}))) as Record<string, unknown>;
       if (!csRestore.ok || !csJson.ok) {
-        res.status(csRestore.status || 500).json(csJson);
+        res.status(csRestore.status || 500).json({
+          ok: false,
+          error: (csJson.error as string) || `Codespace restore returned HTTP ${csRestore.status}`,
+          ...csJson,
+        });
         return;
       }
       res.json({
