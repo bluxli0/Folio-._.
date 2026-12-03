@@ -13313,7 +13313,7 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
         });
         return;
       }
-      const list = await resolveChatGitHubCodespaces(ghToken);
+      const list = await resolveChatGitHubCodespaces(ghToken, true);
       const target = list.find((c) => c.repo.toLowerCase().includes('folio')) || list[0];
       if (!target) {
         res.status(404).json({ ok: false, error: 'No Folio GitHub Codespace found.' });
@@ -13336,7 +13336,23 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
                 'X-GitHub-Api-Version': '2022-11-28',
               },
             }).catch(() => null);
-            await new Promise((r) => setTimeout(r, 2500));
+            const stopDl = Date.now() + 28_000;
+            while (Date.now() < stopDl) {
+              await new Promise((r) => setTimeout(r, 2000));
+              const stRes = await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}`, {
+                signal: AbortSignal.timeout(4000),
+                headers: {
+                  Authorization: `Bearer ${ghToken}`,
+                  Accept: 'application/vnd.github+json',
+                  'User-Agent': 'Folio-Studio',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                },
+              }).catch(() => null);
+              if (stRes?.ok) {
+                const sj = (await stRes.json()) as { state?: string };
+                if (sj.state === 'Shutdown') break;
+              }
+            }
             target.state = 'Shutdown';
           }
         }
@@ -13356,6 +13372,7 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
             'X-GitHub-Api-Version': '2022-11-28',
           },
         }).catch(() => null);
+        chatGitHubCodespacesCache.clear();
       }
 
       const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
@@ -13379,7 +13396,7 @@ app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
         return false;
       };
 
-      const ready = await waitBridgeReady(75_000);
+      const ready = await waitBridgeReady(95_000);
       if (!ready) {
         res.status(504).json({ ok: false, error: `Codespace ${target.name} bridge did not wake in time.` });
         return;
