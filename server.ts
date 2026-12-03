@@ -830,11 +830,14 @@ function detectCreativeIntents(msgs: IncomingMessage[]): CreativeIntentProfile {
   return { animation, mathCurve, pixel, model3d, blender, explainer, hybrid, evo };
 }
 
+export type NeoTierId = 'auto' | '0.5b' | '1.5b' | 'coder-1.5b' | '3b' | '3b-coder';
+
 interface ChatPipelineParams {
   threadId?: string;
   messages: IncomingMessage[];
   modelId?: ModelChoiceId;
   neoMode?: 'llm' | 'rule';
+  neoTier?: NeoTierId;
   autoFallback?: boolean;
   systemInstruction?: string;
   safetyFilters?: IncomingSafetyFilters;
@@ -1227,20 +1230,91 @@ async function createFolioBackup(label?: string): Promise<{
   }
 }
 
-function getSystemHealthSnapshot() {
-  const mem = getMemInfoStats();
-  const rssMb = Math.round(process.memoryUsage().rss / 1024 / 1024);
+const NEO4_TIER_SPECS: Record<
+  Exclude<NeoTierId, 'auto'>,
+  {
+    id: Exclude<NeoTierId, 'auto'>;
+    label: string;
+    filename: string;
+    url: string;
+    minFreeMb: number;
+    approxSizeHuman: string;
+    role: 'general' | 'coder';
+  }
+> = {
+  '3b-coder': {
+    id: '3b-coder',
+    label: 'Qwen2.5-Coder 3B Q4_K_M',
+    filename: 'qwen2.5-coder-3b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf',
+    minFreeMb: 2800,
+    approxSizeHuman: '~2.1 GB',
+    role: 'coder',
+  },
+  '3b': {
+    id: '3b',
+    label: 'Qwen2.5 3B Instruct Q4_K_M',
+    filename: 'qwen2.5-3b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf',
+    minFreeMb: 2800,
+    approxSizeHuman: '~2.1 GB',
+    role: 'general',
+  },
+  'coder-1.5b': {
+    id: 'coder-1.5b',
+    label: 'Qwen2.5-Coder 1.5B Q4_K_M',
+    filename: 'qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+    minFreeMb: 1650,
+    approxSizeHuman: '~1.1 GB',
+    role: 'coder',
+  },
+  '1.5b': {
+    id: '1.5b',
+    label: 'Qwen2.5 1.5B Instruct Q4_K_M',
+    filename: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+    minFreeMb: 1650,
+    approxSizeHuman: '~1.1 GB',
+    role: 'general',
+  },
+  '0.5b': {
+    id: '0.5b',
+    label: 'Qwen2.5 0.5B Instruct Q4_K_M',
+    filename: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+    minFreeMb: 1100,
+    approxSizeHuman: '~398 MB',
+    role: 'general',
+  },
+};
 
+function sanitizeNeoTier(raw: unknown): NeoTierId {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === '0.5b' || s === '1.5b' || s === 'coder-1.5b' || s === '3b' || s === '3b-coder') {
+    return s;
+  }
+  return 'auto';
+}
+
+function resolveAutoNeoTier(freeRamMb: number): Exclude<NeoTierId, 'auto'> {
+  if (freeRamMb >= 3000) return '3b';
+  if (freeRamMb >= 1750) return '1.5b';
+  return '0.5b';
+}
+
+function getSystemHealthSnapshot(): Record<string, unknown> {
+  const mem = getMemInfoStats();
+  const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
   let diskTotalGb = 0;
   let diskFreeGb = 0;
   let diskUsedGb = 0;
   try {
-    const stat = fs.statfsSync(__dirname);
-    const bsize = Number(stat.bsize);
-    const blocks = Number(stat.blocks);
-    const bavail = Number(stat.bavail);
-    diskTotalGb = Number(((blocks * bsize) / 1024 ** 3).toFixed(2));
-    diskFreeGb = Number(((bavail * bsize) / 1024 ** 3).toFixed(2));
+    const statFs = fs.statfsSync(__dirname);
+    const totalBytes = Number(statFs.blocks) * Number(statFs.bsize);
+    const availBytes = Number(statFs.bavail) * Number(statFs.bsize);
+    diskTotalGb = Number((totalBytes / 1024 ** 3).toFixed(2));
+    diskFreeGb = Number((availBytes / 1024 ** 3).toFixed(2));
     diskUsedGb = Number(Math.max(0, diskTotalGb - diskFreeGb).toFixed(2));
   } catch {
     // Ignore statfs unavailability
@@ -1278,12 +1352,25 @@ function getSystemHealthSnapshot() {
     '/usr/local/bin/llama-cli',
   ];
   const llamaBinPath = llamaBinCandidates.find((p) => fs.existsSync(p)) || null;
-  const availableModels: Array<{ name: string; sizeBytes: number; sizeHuman: string }> = [];
+  const llamaServerPath =
+    [path.join(FOLIO_BIN_DIR, 'llama-server'), '/usr/local/bin/llama-server'].find((p) =>
+      fs.existsSync(p)
+    ) || null;
+
+  const availableModels: Array<{ name: string; sizeBytes: number; sizeHuman: string; tier?: string }> = [];
+  const fileToTier = new Map<string, string>(
+    Object.values(NEO4_TIER_SPECS).map((spec) => [spec.filename, spec.id])
+  );
   if (fs.existsSync(modelsDir)) {
     const ggufFiles = fs.readdirSync(modelsDir).filter((f) => f.endsWith('.gguf')).sort();
     for (const f of ggufFiles) {
       const sz = statSize(path.join(modelsDir, f));
-      availableModels.push({ name: f, sizeBytes: sz, sizeHuman: formatBytesHuman(sz) });
+      availableModels.push({
+        name: f,
+        sizeBytes: sz,
+        sizeHuman: formatBytesHuman(sz),
+        tier: fileToTier.get(f),
+      });
     }
   }
 
@@ -1292,13 +1379,21 @@ function getSystemHealthSnapshot() {
       ? process.env.FOLIO_TINY_LLM_MODEL
       : null;
   if (!ggufModelPath && fs.existsSync(modelsDir)) {
-    const m15b = path.join(modelsDir, 'qwen2.5-1.5b-instruct-q4_k_m.gguf');
-    const m05b = path.join(modelsDir, 'qwen2.5-0.5b-instruct-q4_k_m.gguf');
-    if (mem.freeRamMb >= 1650 && fs.existsSync(m15b)) {
-      ggufModelPath = m15b;
-    } else if (fs.existsSync(m05b)) {
-      ggufModelPath = m05b;
-    } else if (availableModels.length > 0) {
+    const orderedCandidates = [
+      NEO4_TIER_SPECS['3b'],
+      NEO4_TIER_SPECS['3b-coder'],
+      NEO4_TIER_SPECS['1.5b'],
+      NEO4_TIER_SPECS['coder-1.5b'],
+      NEO4_TIER_SPECS['0.5b'],
+    ];
+    for (const spec of orderedCandidates) {
+      const p = path.join(modelsDir, spec.filename);
+      if (fs.existsSync(p) && (mem.freeRamMb <= 0 || mem.freeRamMb >= spec.minFreeMb)) {
+        ggufModelPath = p;
+        break;
+      }
+    }
+    if (!ggufModelPath && availableModels.length > 0) {
       ggufModelPath = path.join(modelsDir, availableModels[0].name);
     }
   }
@@ -1336,12 +1431,23 @@ function getSystemHealthSnapshot() {
       tinyLlmMinFreeMb: 1100,
     },
     tinyLocalLlm: {
+      engineVersion: '4.5',
       installed: Boolean(llamaBinPath && ggufModelPath),
       binaryPath: llamaBinPath,
+      warmServerAvailable: Boolean(llamaServerPath),
       modelName: ggufModelPath ? path.basename(ggufModelPath) : null,
       modelSizeBytes: ggufSizeBytes,
       modelSizeHuman: ggufSizeBytes > 0 ? formatBytesHuman(ggufSizeBytes) : null,
+      recommendedTier: resolveAutoNeoTier(mem.freeRamMb),
+      supportedTiers: Object.values(NEO4_TIER_SPECS).map((s) => ({
+        id: s.id,
+        label: s.label,
+        approxSizeHuman: s.approxSizeHuman,
+        minFreeMb: s.minFreeMb,
+        installed: fs.existsSync(path.join(modelsDir, s.filename)),
+      })),
       availableModels,
+      codespaceOffloadReady: Boolean(process.env.CODESPACES !== 'true' && getOrCreateBridgeToken(false)),
     },
     remoteLlm: {
       configured: Boolean(remoteUrl),
@@ -1379,6 +1485,160 @@ function getSystemHealthSnapshot() {
   };
 }
 
+async function runNeo4LocalPython(payload: Record<string, unknown>): Promise<{
+  ok: boolean;
+  thoughts?: string;
+  text?: string;
+  audit?: unknown;
+  engineMeta?: Record<string, unknown>;
+  error?: string;
+}> {
+  const engineScript = path.join(__dirname, 'python', 'neo4_engine.py');
+  if (!fs.existsSync(engineScript)) {
+    return { ok: false, error: 'Python Neo 4 engine not found at python/neo4_engine.py.' };
+  }
+
+  const pyProcess = spawn('python3', [engineScript, '--json'], {
+    cwd: __dirname,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  pyProcess.stdout.on('data', (data: Buffer) => {
+    stdout += data.toString('utf8');
+  });
+  pyProcess.stderr.on('data', (data: Buffer) => {
+    stderr += data.toString('utf8');
+  });
+
+  pyProcess.stdin.write(JSON.stringify(payload));
+  pyProcess.stdin.end();
+
+  const exitCode = await new Promise<number>((resolve) => {
+    pyProcess.on('close', (c) => resolve(c ?? 0));
+    pyProcess.on('error', () => resolve(1));
+  });
+
+  if (exitCode !== 0) {
+    return {
+      ok: false,
+      error: `Neo 4 engine process exited with code ${exitCode}: ${stderr.slice(0, 300)}`,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(stdout.trim()) as {
+      ok?: boolean;
+      thoughts?: string;
+      text?: string;
+      audit?: unknown;
+      engineMeta?: Record<string, unknown>;
+    };
+    return { ok: true, ...parsed };
+  } catch {
+    return { ok: true, text: stdout };
+  }
+}
+
+async function dispatchNeo4ToCodespace(
+  payload: Record<string, unknown>,
+  ghToken: string | null,
+  autoWake = false
+): Promise<{
+  ok: boolean;
+  codespaceName?: string;
+  thoughts?: string;
+  text?: string;
+  audit?: unknown;
+  engineMeta?: Record<string, unknown>;
+} | null> {
+  if (process.env.CODESPACES === 'true' || !ghToken) return null;
+  const bridgeToken = getOrCreateBridgeToken(false);
+  if (!bridgeToken) return null;
+
+  try {
+    const list = await resolveChatGitHubCodespaces(ghToken);
+    const target =
+      list.find((c) => c.repo.toLowerCase().includes('folio')) ||
+      list[0];
+    if (!target || !/^[a-zA-Z0-9-]{3,80}$/.test(target.name)) return null;
+
+    if (target.state !== 'Available' && !autoWake) {
+      return null;
+    }
+
+    if (target.state === 'Shutdown' && autoWake) {
+      await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'Folio-Studio',
+          'X-GitHub-Api-Version': '2022-11-28',
+        },
+      }).catch(() => null);
+    }
+
+    const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
+    const deadline = Date.now() + (autoWake && target.state !== 'Available' ? 35_000 : 4_500);
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const h = await fetch(`${bridgeBaseUrl}/health`, {
+          signal: AbortSignal.timeout(3000),
+          headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
+        });
+        if (h.ok) {
+          const hj = (await h.json()) as { ok?: boolean; bridge?: boolean };
+          if (hj.ok && hj.bridge) {
+            ready = true;
+            break;
+          }
+        }
+      } catch {
+        // Tunnel warming up or offline
+      }
+      if (!autoWake) break;
+      await new Promise((r) => setTimeout(r, 2500));
+    }
+    if (!ready) return null;
+
+    const neoRes = await fetch(`${bridgeBaseUrl}/neo4`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(90_000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+        'X-Tunnel-Skip-AntiPhishing-Page': '1',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!neoRes.ok) return null;
+    const data = (await neoRes.json()) as {
+      ok?: boolean;
+      thoughts?: string;
+      text?: string;
+      audit?: unknown;
+      engineMeta?: Record<string, unknown>;
+    };
+    if (!data?.ok || !data.text) return null;
+    return {
+      ok: true,
+      codespaceName: target.name,
+      thoughts: data.thoughts,
+      text: data.text,
+      audit: data.audit,
+      engineMeta: {
+        ...(data.engineMeta || {}),
+        host: `Codespace (${target.name})`,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function runNeo4Pipeline(params: ChatPipelineParams, fallbackFrom?: ModelChoiceId): Promise<void> {
   const {
     messages,
@@ -1386,6 +1646,8 @@ async function runNeo4Pipeline(params: ChatPipelineParams, fallbackFrom?: ModelC
     thinkingMode,
     entropicAuditorEnabled,
     semanticEngineEnabled,
+    activeWorkspaceId,
+    ghToken,
     onEvent,
     isClientClosed,
   } = params;
@@ -1399,19 +1661,36 @@ async function runNeo4Pipeline(params: ChatPipelineParams, fallbackFrom?: ModelC
 
   const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user');
   const prompt = lastUserMsg?.text || 'Hello Neo';
+  const neoMode = params.neoMode || 'llm';
+  const neoTier = sanitizeNeoTier(params.neoTier);
 
-  const engineScript = path.join(__dirname, 'python', 'neo4_engine.py');
-  if (!fs.existsSync(engineScript)) {
-    onEvent({ type: 'error', message: 'Python Neo 4 engine not found at python/neo4_engine.py.' });
-    return;
-  }
+  const wsId = sanitizeWorkspaceId(activeWorkspaceId || 'folio-sandbox-1');
+  const scannedWs = await scanWorkspaceFiles(getWorkspaceDir(wsId)).catch(() => ({ files: [] }));
+  const workspaceFiles = scannedWs.files.slice(0, 25).map((f) => f.path);
 
-  const payload = {
+  const mappedMessages = messages.map((m) => ({
+    role: m.role,
+    text: m.text,
+    ...(Array.isArray(m.attachments) && m.attachments.length > 0
+      ? {
+          attachments: m.attachments.slice(0, 6).map((a) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            textContent: typeof a.textContent === 'string' ? a.textContent.slice(0, 1200) : '',
+          })),
+        }
+      : {}),
+  }));
+
+  const payload: Record<string, unknown> = {
     mode: 'chat',
     prompt,
-    messages: messages.map((m) => ({ role: m.role, text: m.text })),
-    neoMode: params.neoMode || 'llm',
-    neo_mode: params.neoMode || 'llm',
+    messages: mappedMessages,
+    workspaceFiles,
+    neoMode,
+    neo_mode: neoMode,
+    neoTier,
+    neo_tier: neoTier,
     thinkingMode: thinkingMode || 'medium',
     thinking_mode: thinkingMode || 'medium',
     semanticEngineEnabled: semanticEngineEnabled !== false,
@@ -1427,52 +1706,59 @@ async function runNeo4Pipeline(params: ChatPipelineParams, fallbackFrom?: ModelC
       .map((t) => ({ name: t.name, description: t.description })),
   };
 
-  const pyProcess = spawn('python3', [engineScript, '--json'], {
-    cwd: __dirname,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
+  let result: {
+    ok: boolean;
+    thoughts?: string;
+    text?: string;
+    audit?: unknown;
+    engineMeta?: Record<string, unknown>;
+    codespaceName?: string;
+    error?: string;
+  } | null = null;
 
-  let stdout = '';
-  let stderr = '';
+  // Auto-offload heavy / 3B Neural LLM requests to the active 8 GB Codespace compute bridge when on 4 GB Cloud Run
+  const hasRemoteLlm = Boolean((process.env.FOLIO_REMOTE_LLM_URL || '').trim());
+  const localFreeMb = getAvailableRamMb();
+  const wantsHeavyTier = neoTier === '3b' || neoTier === '3b-coder';
+  const localModelsDir = path.resolve(__dirname, '.folio-data', 'models');
+  const hasLocalGguf =
+    fs.existsSync(localModelsDir) &&
+    fs.readdirSync(localModelsDir).some((f) => f.endsWith('.gguf'));
 
-  pyProcess.stdout.on('data', (data: Buffer) => {
-    stdout += data.toString('utf8');
-  });
+  if (
+    neoMode === 'llm' &&
+    process.env.CODESPACES !== 'true' &&
+    !hasRemoteLlm &&
+    ghToken &&
+    (wantsHeavyTier || !hasLocalGguf || localFreeMb < 1650)
+  ) {
+    const csResult = await dispatchNeo4ToCodespace(payload, ghToken, wantsHeavyTier);
+    if (csResult && csResult.ok) {
+      result = csResult;
+      const metaModel = String(csResult.engineMeta?.model || 'Codespace GGUF');
+      result.thoughts = `${csResult.thoughts ? csResult.thoughts + '\n' : ''}• Offloaded Neo 4.5 Neural inference to 8 GB Codespace (${csResult.codespaceName}, model=${metaModel})`;
+    }
+  }
 
-  pyProcess.stderr.on('data', (data: Buffer) => {
-    stderr += data.toString('utf8');
-  });
-
-  pyProcess.stdin.write(JSON.stringify(payload));
-  pyProcess.stdin.end();
-
-  const exitCode = await new Promise<number>((resolve) => {
-    pyProcess.on('close', (c) => resolve(c ?? 0));
-    pyProcess.on('error', () => resolve(1));
-  });
+  if (!result) {
+    result = await runNeo4LocalPython(payload);
+  }
 
   if (isClientClosed()) return;
 
-  if (exitCode !== 0) {
+  if (!result.ok) {
     onEvent({
       type: 'error',
-      message: `Neo 4 engine process exited with code ${exitCode}: ${stderr.slice(0, 300)}`,
+      message: result.error || 'Neo 4 engine failed.',
     });
     return;
   }
 
-  let parsedOutput: { ok?: boolean; thoughts?: string; text?: string; audit?: unknown } = {};
-  try {
-    parsedOutput = JSON.parse(stdout.trim());
-  } catch {
-    parsedOutput = { ok: true, text: stdout };
+  if (result.thoughts && thinkingMode !== 'minimal') {
+    onEvent({ type: 'thought', text: result.thoughts + '\n' });
   }
 
-  if (parsedOutput.thoughts && thinkingMode !== 'minimal') {
-    onEvent({ type: 'thought', text: parsedOutput.thoughts + '\n' });
-  }
-
-  const responseText = parsedOutput.text || stdout;
+  const responseText = result.text || '';
   const chunkSize = 28;
   for (let i = 0; i < responseText.length; i += chunkSize) {
     if (isClientClosed()) break;
@@ -2644,6 +2930,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     messages,
     modelId,
     neoMode,
+    neoTier,
     autoFallback,
     systemInstruction,
     safetyFilters,
@@ -2661,6 +2948,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
     neoMode?: 'llm' | 'rule';
+    neoTier?: NeoTierId;
     autoFallback?: boolean;
     systemInstruction?: string;
     safetyFilters?: IncomingSafetyFilters;
@@ -2716,6 +3004,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       messages,
       modelId,
       neoMode,
+      neoTier,
       autoFallback,
       systemInstruction,
       safetyFilters,
@@ -2749,6 +3038,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
     messages,
     modelId,
     neoMode,
+    neoTier,
     autoFallback,
     systemInstruction,
     safetyFilters,
@@ -2766,6 +3056,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
     neoMode?: 'llm' | 'rule';
+    neoTier?: NeoTierId;
     autoFallback?: boolean;
     systemInstruction?: string;
     safetyFilters?: IncomingSafetyFilters;
@@ -2812,6 +3103,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
       messages,
       modelId,
       neoMode,
+      neoTier,
       autoFallback: autoFallback ?? true,
       systemInstruction,
       safetyFilters,
@@ -12784,80 +13076,189 @@ async function streamDownloadToFile(url: string, destPath: string): Promise<void
   await fs.promises.rename(tmpPath, destPath);
 }
 
-app.post('/api/system/restore-llm', async (_req: Request, res: Response) => {
-  try {
-    await ensureFolioDocsIndexedOnBoot(true);
-    const freeMb = getAvailableRamMb();
-    const modelsDir = path.resolve(__dirname, '.folio-data', 'models');
-    const llamaBase = path.resolve(__dirname, '.folio-data', 'llama', 'llama-b12780');
-    const llamaWrapper = path.join(FOLIO_BIN_DIR, 'llama-completion');
-    const qwen05bPath = path.join(modelsDir, 'qwen2.5-0.5b-instruct-q4_k_m.gguf');
+async function installLocalLlmTier(requestedTierRaw: unknown): Promise<{
+  ok: boolean;
+  status?: number;
+  actions?: string[];
+  tier?: string;
+  modelName?: string;
+  error?: string;
+}> {
+  if (os.platform() !== 'linux' || os.arch() !== 'x64') {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Automated llama.cpp binary restore is supported on Linux x64 hosts.',
+    };
+  }
 
-    if (os.platform() !== 'linux' || os.arch() !== 'x64') {
-      res.status(400).json({ ok: false, error: 'Automated llama.cpp binary restore is supported on Linux x64 hosts.' });
+  await ensureFolioDocsIndexedOnBoot(true);
+  const freeMb = getAvailableRamMb();
+  const tierId = sanitizeNeoTier(requestedTierRaw);
+  const resolvedTier = tierId === 'auto' ? resolveAutoNeoTier(freeMb) : tierId;
+  const spec = NEO4_TIER_SPECS[resolvedTier];
+
+  const modelsDir = path.resolve(__dirname, '.folio-data', 'models');
+  const llamaBase = path.resolve(__dirname, '.folio-data', 'llama', 'llama-b12780');
+  const llamaWrapper = path.join(FOLIO_BIN_DIR, 'llama-completion');
+  const modelPath = path.join(modelsDir, spec.filename);
+  const actions: string[] = ['folio_docs.db verified'];
+
+  if (!fs.existsSync(llamaWrapper) || !fs.existsSync(path.join(llamaBase, 'llama-completion'))) {
+    if (freeMb > 0 && freeMb < 900) {
+      return {
+        ok: false,
+        status: 507,
+        error: `Only ${freeMb} MB free RAM available; wait a moment before extracting llama.cpp binary.`,
+      };
+    }
+    const tarTmp = path.join(os.tmpdir(), `llama-b12780-${Date.now()}.tar.gz`);
+    try {
+      await streamDownloadToFile(
+        'https://github.com/ggml-org/llama.cpp/releases/download/b12780/llama-b12780-bin-ubuntu-x64.tar.gz',
+        tarTmp
+      );
+      await fs.promises.mkdir(llamaBase, { recursive: true });
+      await fs.promises.mkdir(FOLIO_BIN_DIR, { recursive: true });
+      const extCode = await new Promise<number>((resolve) => {
+        const cp = spawn('tar', ['-xzf', tarTmp, '-C', llamaBase, '--strip-components=1'], { stdio: 'ignore' });
+        cp.on('close', (c) => resolve(c ?? 1));
+        cp.on('error', () => resolve(1));
+      });
+      if (extCode !== 0) {
+        throw new Error('Failed to extract llama-b12780 tarball');
+      }
+      const wrapperBody = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-completion" "$@"\n`;
+      await fs.promises.writeFile(llamaWrapper, wrapperBody, { mode: 0o755 });
+      const cliWrapper = path.join(FOLIO_BIN_DIR, 'llama-cli');
+      const cliBody = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-cli" "$@"\n`;
+      await fs.promises.writeFile(cliWrapper, cliBody, { mode: 0o755 });
+      if (fs.existsSync(path.join(llamaBase, 'llama-server'))) {
+        const srvWrapper = path.join(FOLIO_BIN_DIR, 'llama-server');
+        const srvBody = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-server" "$@"\n`;
+        await fs.promises.writeFile(srvWrapper, srvBody, { mode: 0o755 });
+      }
+      actions.push('llama.cpp b12780 installed');
+    } finally {
+      await fs.promises.rm(tarTmp, { force: true }).catch(() => {});
+    }
+  } else {
+    actions.push('llama.cpp b12780 already present');
+  }
+
+  if (!fs.existsSync(modelPath)) {
+    const currentFreeMb = getAvailableRamMb();
+    if (currentFreeMb > 0 && currentFreeMb < spec.minFreeMb) {
+      return {
+        ok: false,
+        status: 507,
+        error: `Only ${currentFreeMb} MB free RAM; need >=${spec.minFreeMb} MB to safely stream/run ${spec.label}. Try tier '0.5b' locally or install '3b' / '3b-coder' on your 8 GB Codespace.`,
+      };
+    }
+    await streamDownloadToFile(spec.url, modelPath);
+    actions.push(`${spec.label} streamed to disk`);
+  } else {
+    actions.push(`${spec.label} already present`);
+  }
+
+  return {
+    ok: true,
+    actions,
+    tier: resolvedTier,
+    modelName: spec.filename,
+  };
+}
+
+app.post('/api/system/restore-llm', async (req: Request, res: Response) => {
+  try {
+    const body = (req.body || {}) as { tier?: string; target?: string };
+    const requestedTarget = typeof body.target === 'string' ? body.target.trim().toLowerCase() : 'local';
+
+    if (requestedTarget === 'codespace' && process.env.CODESPACES !== 'true') {
+      const ghToken = getGitHubTokenForRequest(req);
+      const bridgeToken = getOrCreateBridgeToken(false);
+      if (!ghToken || !bridgeToken) {
+        res.status(400).json({
+          ok: false,
+          error: 'Sign in with GitHub and ensure FOLIO_BRIDGE_TOKEN is synced to upgrade Neo 4 inside the Codespace.',
+        });
+        return;
+      }
+      const list = await resolveChatGitHubCodespaces(ghToken);
+      const target = list.find((c) => c.repo.toLowerCase().includes('folio')) || list[0];
+      if (!target) {
+        res.status(404).json({ ok: false, error: 'No Folio GitHub Codespace found.' });
+        return;
+      }
+      if (target.state === 'Shutdown') {
+        await fetch(`https://api.github.com/user/codespaces/${encodeURIComponent(target.name)}/start`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'Folio-Studio',
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+        }).catch(() => null);
+      }
+      const bridgeBaseUrl = `https://${target.name}-${FOLIO_BRIDGE_PORT}.app.github.dev`;
+      const deadline = Date.now() + 55_000;
+      let ready = false;
+      while (Date.now() < deadline) {
+        try {
+          const h = await fetch(`${bridgeBaseUrl}/health`, {
+            signal: AbortSignal.timeout(3500),
+            headers: { 'X-Tunnel-Skip-AntiPhishing-Page': '1' },
+          });
+          if (h.ok) {
+            ready = true;
+            break;
+          }
+        } catch {
+          // warming
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+      }
+      if (!ready) {
+        res.status(504).json({ ok: false, error: `Codespace ${target.name} bridge did not wake in time.` });
+        return;
+      }
+      const csRestore = await fetch(`${bridgeBaseUrl}/restore-llm`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(240_000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bridgeToken}`,
+          'X-Tunnel-Skip-AntiPhishing-Page': '1',
+        },
+        body: JSON.stringify({ tier: body.tier || '3b' }),
+      });
+      const csJson = (await csRestore.json()) as Record<string, unknown>;
+      if (!csRestore.ok || !csJson.ok) {
+        res.status(csRestore.status || 500).json(csJson);
+        return;
+      }
+      res.json({
+        ok: true,
+        target: 'codespace',
+        codespaceName: target.name,
+        ...csJson,
+        health: getSystemHealthSnapshot(),
+      });
       return;
     }
 
-    const actions: string[] = ['folio_docs.db verified'];
-
-    if (!fs.existsSync(llamaWrapper) || !fs.existsSync(path.join(llamaBase, 'llama-completion'))) {
-      if (freeMb > 0 && freeMb < 900) {
-        res.status(507).json({
-          ok: false,
-          error: `Only ${freeMb} MB free RAM available; wait a moment before extracting llama.cpp binary.`,
-        });
-        return;
-      }
-      const tarTmp = path.join(os.tmpdir(), `llama-b12780-${Date.now()}.tar.gz`);
-      try {
-        await streamDownloadToFile(
-          'https://github.com/ggml-org/llama.cpp/releases/download/b12780/llama-b12780-bin-ubuntu-x64.tar.gz',
-          tarTmp
-        );
-        await fs.promises.mkdir(llamaBase, { recursive: true });
-        await fs.promises.mkdir(FOLIO_BIN_DIR, { recursive: true });
-        const extCode = await new Promise<number>((resolve) => {
-          const cp = spawn('tar', ['-xzf', tarTmp, '-C', llamaBase, '--strip-components=1'], { stdio: 'ignore' });
-          cp.on('close', (c) => resolve(c ?? 1));
-          cp.on('error', () => resolve(1));
-        });
-        if (extCode !== 0) {
-          throw new Error('Failed to extract llama-b12780 tarball');
-        }
-        const wrapperBody = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-completion" "$@"\n`;
-        await fs.promises.writeFile(llamaWrapper, wrapperBody, { mode: 0o755 });
-        const cliWrapper = path.join(FOLIO_BIN_DIR, 'llama-cli');
-        const cliBody = `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-cli" "$@"\n`;
-        await fs.promises.writeFile(cliWrapper, cliBody, { mode: 0o755 });
-        actions.push('llama.cpp b12780 installed');
-      } finally {
-        await fs.promises.rm(tarTmp, { force: true }).catch(() => {});
-      }
-    } else {
-      actions.push('llama.cpp b12780 already present');
+    const result = await installLocalLlmTier(body.tier);
+    if (!result.ok) {
+      res.status(result.status || 500).json({ ok: false, error: result.error });
+      return;
     }
-
-    if (!fs.existsSync(qwen05bPath)) {
-      const currentFreeMb = getAvailableRamMb();
-      if (currentFreeMb > 0 && currentFreeMb < 1100) {
-        res.status(507).json({
-          ok: false,
-          error: `Only ${currentFreeMb} MB free RAM; need >=1100 MB to safely stream Qwen2.5-0.5B GGUF.`,
-        });
-        return;
-      }
-      await streamDownloadToFile(
-        'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
-        qwen05bPath
-      );
-      actions.push('Qwen2.5-0.5B GGUF streamed to disk');
-    } else {
-      actions.push('Qwen2.5-0.5B GGUF already present');
-    }
-
     res.json({
       ok: true,
-      actions,
+      target: 'local',
+      tier: result.tier,
+      modelName: result.modelName,
+      actions: result.actions,
       health: getSystemHealthSnapshot(),
     });
   } catch (err) {
@@ -13088,6 +13489,43 @@ function startCodespaceBridgeServer() {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Bridge execution failed.',
+      });
+    }
+  });
+
+  bridgeApp.post('/neo4', async (req: Request, res: Response) => {
+    if (!timingSafeBearerMatch(req.headers.authorization, expectedToken)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized bridge request.' });
+      return;
+    }
+    try {
+      const payload = (req.body || {}) as Record<string, unknown>;
+      const result = await runNeo4LocalPython(payload);
+      res.status(result.ok ? 200 : 500).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Neo 4 bridge execution failed.',
+      });
+    }
+  });
+
+  bridgeApp.post('/restore-llm', async (req: Request, res: Response) => {
+    if (!timingSafeBearerMatch(req.headers.authorization, expectedToken)) {
+      res.status(401).json({ ok: false, error: 'Unauthorized bridge request.' });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { tier?: string };
+      const result = await installLocalLlmTier(body.tier || '3b');
+      res.status(result.ok ? 200 : result.status || 500).json({
+        ...result,
+        health: getSystemHealthSnapshot(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Bridge LLM restore failed.',
       });
     }
   });

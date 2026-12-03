@@ -58,6 +58,7 @@ export interface FolioChatMessage {
 export interface FolioChatOptions {
   modelId?: FolioModelId;
   neoMode?: 'llm' | 'rule';
+  neoTier?: 'auto' | '0.5b' | '1.5b' | 'coder-1.5b' | '3b' | '3b-coder';
   autoFallback?: boolean;
   thinkingMode?: 'minimal' | 'low' | 'medium' | 'high' | 'deep';
   systemInstruction?: string;
@@ -125,6 +126,7 @@ export class FolioClient {
         messages,
         modelId: options.modelId ?? 'auto',
         neoMode: options.neoMode ?? 'llm',
+        neoTier: options.neoTier ?? 'auto',
         autoFallback: options.autoFallback ?? true,
         thinkingMode: options.thinkingMode ?? 'medium',
         systemInstruction: options.systemInstruction,
@@ -171,8 +173,15 @@ export class FolioClient {
     return res.json();
   }
 
-  async restoreLlm(): Promise<{ ok: boolean; installed?: boolean; model?: string; message?: string }> {
-    const res = await fetch(this.url('/api/system/restore-llm'), { method: 'POST' });
+  async restoreLlm(options?: {
+    tier?: 'auto' | '0.5b' | '1.5b' | 'coder-1.5b' | '3b' | '3b-coder';
+    target?: 'local' | 'codespace';
+  }): Promise<{ ok: boolean; installed?: boolean; tier?: string; modelName?: string; actions?: string[]; message?: string }> {
+    const res = await fetch(this.url('/api/system/restore-llm'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options || {}),
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `LLM restore failed (${res.status})`);
     return data;

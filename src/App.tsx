@@ -10,6 +10,7 @@ import {
   FontPresetId,
   InstructionProfile,
   ModelChoiceId,
+  NeoTierId,
   RetentionMode,
   SafetyFiltersConfig,
   SafetyLevel,
@@ -228,6 +229,7 @@ function createNewThread(
     modelId,
     autoFallback: true,
     neoMode: 'llm',
+    neoTier: 'auto',
     systemInstruction: DEFAULT_SYSTEM_INSTRUCTION,
     safetyFilters,
     immersivePureCode: opts?.immersivePureCode ?? getDefaultPureCodePref(),
@@ -305,6 +307,14 @@ function normalizeThread(raw: Partial<ConversationThread> & Record<string, unkno
     modelId,
     autoFallback: typeof raw.autoFallback === 'boolean' ? raw.autoFallback : true,
     neoMode: raw.neoMode === 'rule' ? 'rule' : 'llm',
+    neoTier:
+      raw.neoTier === '0.5b' ||
+      raw.neoTier === '1.5b' ||
+      raw.neoTier === 'coder-1.5b' ||
+      raw.neoTier === '3b' ||
+      raw.neoTier === '3b-coder'
+        ? raw.neoTier
+        : 'auto',
     systemInstruction:
       typeof raw.systemInstruction === 'string'
         ? raw.systemInstruction
@@ -1025,6 +1035,7 @@ export default function App() {
           modelId,
           autoFallback,
           neoMode: currentThread?.neoMode || 'llm',
+          neoTier: currentThread?.neoTier || 'auto',
           systemInstruction,
           safetyFilters,
           activeWorkspaceId,
@@ -2404,6 +2415,10 @@ export default function App() {
             neoMode={activeThread.neoMode || 'llm'}
             onChangeNeoMode={(neoMode) =>
               updateThread(activeThread.id, (t) => ({ ...t, neoMode }))
+            }
+            neoTier={activeThread.neoTier || 'auto'}
+            onChangeNeoTier={(neoTier: NeoTierId) =>
+              updateThread(activeThread.id, (t) => ({ ...t, neoTier }))
             }
             onChangeModel={(modelId) =>
               updateThread(activeThread.id, (t) => ({ ...t, modelId }))

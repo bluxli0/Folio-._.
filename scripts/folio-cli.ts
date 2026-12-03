@@ -42,7 +42,8 @@ Commands:
   backup list                     List snapshots in .folio-data/backups
   backup restore <filename>       Restore a snapshot archive and re-index docs
   deploy [options]                Deploy Folio to Google Cloud Run (8–32 GiB RAM)
-  setup-llm                       Stream-install llama.cpp b12780 + Qwen2.5-0.5B safely
+  setup-llm [--tier auto|0.5b|1.5b|coder-1.5b|3b|3b-coder]
+                                  Stream-install llama.cpp b12780 + tiered Qwen2.5 GGUF safely
 `);
 }
 
@@ -379,12 +380,58 @@ function cmdBackup(args: string[]): void {
   process.exit(1);
 }
 
-function cmdSetupLlm(): void {
+function cmdSetupLlm(args: string[] = []): void {
   const freeMb = Math.round(os.freemem() / 1024 / 1024);
-  if (freeMb > 0 && freeMb < 1100) {
-    console.error(`Insufficient free RAM (${freeMb} MB < 1100 MB threshold) for safe GGUF download.`);
+  const tierIdx = args.indexOf('--tier');
+  let requestedTier =
+    tierIdx >= 0 && args[tierIdx + 1]
+      ? args[tierIdx + 1].trim().toLowerCase()
+      : (args[0] && !args[0].startsWith('--') ? args[0].trim().toLowerCase() : 'auto');
+
+  const TIER_MAP: Record<string, { file: string; url: string; minFreeMb: number; label: string }> = {
+    '3b-coder': {
+      file: 'qwen2.5-coder-3b-instruct-q4_k_m.gguf',
+      url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf',
+      minFreeMb: 2800,
+      label: 'Qwen2.5-Coder-3B Q4_K_M',
+    },
+    '3b': {
+      file: 'qwen2.5-3b-instruct-q4_k_m.gguf',
+      url: 'https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf',
+      minFreeMb: 2800,
+      label: 'Qwen2.5-3B Q4_K_M',
+    },
+    'coder-1.5b': {
+      file: 'qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+      url: 'https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf',
+      minFreeMb: 1650,
+      label: 'Qwen2.5-Coder-1.5B Q4_K_M',
+    },
+    '1.5b': {
+      file: 'qwen2.5-1.5b-instruct-q4_k_m.gguf',
+      url: 'https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf',
+      minFreeMb: 1650,
+      label: 'Qwen2.5-1.5B Q4_K_M',
+    },
+    '0.5b': {
+      file: 'qwen2.5-0.5b-instruct-q4_k_m.gguf',
+      url: 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+      minFreeMb: 1100,
+      label: 'Qwen2.5-0.5B Q4_K_M',
+    },
+  };
+
+  if (requestedTier === 'auto' || !TIER_MAP[requestedTier]) {
+    requestedTier = freeMb >= 3000 ? '3b' : freeMb >= 1750 ? '1.5b' : '0.5b';
+  }
+  const spec = TIER_MAP[requestedTier];
+  if (freeMb > 0 && freeMb < spec.minFreeMb) {
+    console.error(
+      `Insufficient free RAM (${freeMb} MB < ${spec.minFreeMb} MB threshold) for ${spec.label}. Try --tier 0.5b.`
+    );
     process.exit(1);
   }
+
   const binDir = path.join(ROOT_DIR, '.folio-data', 'bin');
   const modelsDir = path.join(ROOT_DIR, '.folio-data', 'models');
   const llamaBase = path.join(ROOT_DIR, '.folio-data', 'llama', 'llama-b12780');
@@ -413,24 +460,28 @@ function cmdSetupLlm(): void {
       `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-cli" "$@"\n`,
       { mode: 0o755 }
     );
+    if (fs.existsSync(path.join(llamaBase, 'llama-server'))) {
+      fs.writeFileSync(
+        path.join(binDir, 'llama-server'),
+        `#!/usr/bin/env bash\nexport LD_LIBRARY_PATH="${llamaBase}:\${LD_LIBRARY_PATH:-}"\nexec "${llamaBase}/llama-server" "$@"\n`,
+        { mode: 0o755 }
+      );
+    }
   } else {
     console.log('llama.cpp b12780 already present.');
   }
 
-  const qwenPath = path.join(modelsDir, 'qwen2.5-0.5b-instruct-q4_k_m.gguf');
+  const qwenPath = path.join(modelsDir, spec.file);
   if (!fs.existsSync(qwenPath)) {
-    console.log('Streaming Qwen2.5-0.5B-Instruct Q4_K_M GGUF directly to disk...');
-    execFileSync(
-      'curl',
-      ['-fSL', 'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf', '-o', `${qwenPath}.part`],
-      { stdio: 'inherit' }
-    );
+    console.log(`Streaming ${spec.label} GGUF directly to disk...`);
+    execFileSync('curl', ['-fSL', spec.url, '-o', `${qwenPath}.part`], { stdio: 'inherit' });
     fs.renameSync(`${qwenPath}.part`, qwenPath);
   } else {
-    console.log('Qwen2.5-0.5B GGUF already present.');
+    console.log(`${spec.label} GGUF already present.`);
   }
   cmdKb(['ingest-docs']);
-  console.log('Local LLM + Docs ready.');
+  cmdKb(['train-datasets']);
+  console.log(`Neo 4.5 Local LLM (${spec.label}) + Knowledge DB ready.`);
 }
 
 function cmdDeploy(args: string[]): void {
@@ -486,7 +537,7 @@ async function main(): Promise<void> {
       cmdDeploy(rest);
       break;
     case 'setup-llm':
-      cmdSetupLlm();
+      cmdSetupLlm(rest);
       break;
     default:
       printHelp();

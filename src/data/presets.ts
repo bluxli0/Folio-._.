@@ -1,5 +1,6 @@
 import {
   ModelOption,
+  NeoTierId,
   RetentionMode,
   SafetyCategoryKey,
   SafetyFiltersConfig,
@@ -148,11 +149,11 @@ export const MODEL_OPTIONS: ModelOption[] = [
   {
     id: 'neo-4',
     group: 'Local & Remote Hybrid',
-    name: 'Neo 4 (Neural LLM)',
-    shortName: 'Neo 4',
-    description: "When using LLM it's smarter",
+    name: 'Neo 4.5 (Neural LLM)',
+    shortName: 'Neo 4.5',
+    description: 'Hybrid Qwen2.5 (0.5B–3B Codespace) + sharded KB & symbolic solver',
     apiModel: 'neo-4-python',
-    speedLabel: 'Local Py',
+    speedLabel: 'Hybrid Py',
     isLocalPython: true,
   },
   // ── Image Synthesis ──
@@ -166,6 +167,50 @@ export const MODEL_OPTIONS: ModelOption[] = [
     speedLabel: 'Image Gen',
     isPaid: true,
     isImageOnly: true,
+  },
+];
+
+export const NEO_TIER_OPTIONS: Array<{
+  id: NeoTierId;
+  shortLabel: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'auto',
+    shortLabel: 'Auto',
+    label: 'Auto (Best Fit)',
+    description: 'Uses 3B on Codespace / high RAM, or 1.5B / 0.5B locally',
+  },
+  {
+    id: '1.5b',
+    shortLabel: '1.5B',
+    label: 'Qwen2.5 1.5B Instruct (~1.1 GB)',
+    description: 'Balanced local reasoning & instructions (>=1,650 MB free RAM)',
+  },
+  {
+    id: 'coder-1.5b',
+    shortLabel: 'Coder 1.5B',
+    label: 'Qwen2.5-Coder 1.5B (~1.1 GB)',
+    description: 'Tuned for local coding & creative JSON blocks',
+  },
+  {
+    id: '0.5b',
+    shortLabel: '0.5B',
+    label: 'Qwen2.5 0.5B Lite (~398 MB)',
+    description: 'Fastest low-memory local tier (>=1,100 MB free RAM)',
+  },
+  {
+    id: '3b',
+    shortLabel: '3B CS',
+    label: 'Qwen2.5 3B Instruct (~2.1 GB · Codespace)',
+    description: 'Auto-offloads to 8 GB Codespace when local host RAM is tight',
+  },
+  {
+    id: '3b-coder',
+    shortLabel: 'Coder 3B CS',
+    label: 'Qwen2.5-Coder 3B (~2.1 GB · Codespace)',
+    description: 'Flagship coding tier via 8 GB Codespace bridge',
   },
 ];
 
@@ -191,11 +236,11 @@ export function getModelOption(id?: string, neoMode: 'llm' | 'rule' = 'llm'): Mo
   if (opt.id === 'neo-4') {
     return {
       ...opt,
-      name: neoMode === 'llm' ? 'Neo 4 (Neural LLM)' : 'Neo 4 (Rule AI)',
+      name: neoMode === 'llm' ? 'Neo 4.5 (Neural LLM)' : 'Neo 4.5 (Rule AI)',
       description:
         neoMode === 'llm'
-          ? "When using LLM it's smarter"
-          : 'When using rule-based Markov chains 🥀',
+          ? 'Hybrid Qwen2.5 (0.5B–3B Codespace) + sharded KB & symbolic solver'
+          : 'Deterministic Rule AI + symbolic calculus, matrix & Markov chains 🥀',
     };
   }
   return opt;

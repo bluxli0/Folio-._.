@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Neo 4 — Experimental Rule-Based AI Engine for Folio Zero (Update 4.1)
+Neo 4.5 — Hybrid Neural + Symbolic AI Engine for Folio Studio
 Architecture:
   1. Subword Compositional Tokenizer (prefixes, roots, syllables, suffixes)
-  2. Context-Window Semantic Vector Disambiguator (±k token radius across 30+ polysemes)
+  2. Context-Window Semantic Vector Disambiguator (±k token radius across 38+ polysemes)
   3. Order-3 Backoff Markov Chain + CoT Candidate Next-Token Rater + Beam Sentence Scorer
   4. OSASCOMP Adjectival Order Scorer, Auto-Reorderer & POS Syntax Constraint Checker
-  5. AST-Safe Exact Math, Algebra, Calculus Derivative, Statistics, Kinematics & Hitbox Solver
+  5. AST-Safe Exact Math, Algebra, Symbolic Derivatives & Integrals, Linear/Matrix/Vector, Base/Unit & Hitbox Solver
   6. Multilingual Family & Literary Device Analyzer + 120+ Slang/Shortcut Normalizer
-  7. Task-Specific Code & Creative Engine Synthesizer (Python, TS, EVO 3D, StopMotion, Pixel v3)
-  8. Persistent Brain, Dictionaries & Plugins (.folio-data/neo4/)
+  7. Tiered Quantized Local LLM (0.5B -> 1.5B -> Coder -> 3B/4B) + Warm llama-server + Codespace/Remote Bridge
+  8. Persistent Brain, Sharded SQLite FTS5 Knowledge DB & Engine Datasets RAG (.folio-data/neo4/)
   9. Entropic Auditor (Shannon Entropy H, TTR, Bigram Repeat Rate, Grammar Score)
 """
 
@@ -347,6 +347,9 @@ SENSE_ANCHORS: Dict[str, Dict[str, set]] = {
         "GPU/pixel post-processing lighting or CRT filter": {
             "pixel", "crt", "glow", "vignette", "chromatic", "glsl", "fragment", "gpu", "render"
         },
+        "screen sunshade or canopy surface": {
+            "window", "sun", "patio", "tent", "outdoor", "cloth"
+        },
     },
     "hitbox": {
         "bounding collision volume (AABB/sphere) for physics & games": {
@@ -383,6 +386,46 @@ SENSE_ANCHORS: Dict[str, Dict[str, set]] = {
         },
         "metal door-lock opener or musical scale center": {
             "door", "lock", "unlock", "piano", "major", "minor", "chord"
+        },
+    },
+    "token": {
+        "subword LLM unit or cryptographic auth bearer credential": {
+            "llm", "subword", "bpe", "context", "auth", "bearer", "jwt", "session", "prompt"
+        },
+        "arcade/transit coin or physical souvenir marker": {
+            "arcade", "coin", "subway", "machine", "slot", "brass"
+        },
+    },
+    "thread": {
+        "OS concurrent execution unit or conversation message chain": {
+            "cpu", "async", "lock", "mutex", "worker", "chat", "message", "conversation", "fork"
+        },
+        "spun cotton/nylon sewing strand": {
+            "needle", "sew", "fabric", "cloth", "stitch", "spool"
+        },
+    },
+    "stream": {
+        "SSE/byte data flow over network or disk": {
+            "sse", "chunk", "stdout", "pipe", "buffer", "download", "fetch", "audio", "video"
+        },
+        "narrow flowing freshwater creek": {
+            "river", "brook", "water", "fish", "forest", "rocks"
+        },
+    },
+    "port": {
+        "TCP/UDP network socket endpoint (e.g., 3000, 3001)": {
+            "http", "server", "localhost", "tcp", "bridge", "tunnel", "socket", "listen", "3000"
+        },
+        "coastal harbor dock for cargo ships": {
+            "ship", "harbor", "cargo", "dock", "sea", "sail"
+        },
+    },
+    "bridge": {
+        "HTTP/IPC compute relay connecting Cloud Run to a 8 GB Codespace": {
+            "codespace", "remote", "token", "exec", "http", "tunnel", "offload", "host"
+        },
+        "civil engineering span crossing a river or gorge": {
+            "river", "arch", "suspension", "road", "steel", "canyon"
         },
     },
 }
@@ -568,7 +611,9 @@ LINGUISTIC_RESEARCH_TAXONOMY: Dict[str, Any] = {
             "Quadratic Equations (ax^2 + bx + c = 0)",
             "Progressions & Sets (A.P., G.P., Terms, Range, Sets, Variance)",
             "Trigonometry & Probability (sin, cos, tan, comb, perm)",
-            "Symbolic Calculus Derivatives (d/dx polynomial terms)",
+            "Symbolic Calculus Derivatives & Integrals (d/dx, ∫ polynomial terms)",
+            "3D Vector Dot/Cross Products & 2x2/3x3 Matrix Determinants",
+            "Linear Equations (ax + b = c), Unit & Number-Base Conversions",
             "Newtonian Kinematics, Elastic Collisions & AABB/Sphere Hitboxes",
             "Optics & Relativity Physics (M = v/u, 1/f = 1/u + 1/v)",
             "Infinite Non-Terminating Constants (Pi, Euler's number e)",
@@ -578,16 +623,16 @@ LINGUISTIC_RESEARCH_TAXONOMY: Dict[str, Any] = {
 
 DEFAULT_CORPUS_SENTENCES: List[str] = [
     # Identity & Collaborative Tone
-    "Hi! I'm Neo, your personal collaborative partner — ask me anything about code, math, 3D engines, physics, linguistics, or systems design.",
-    "I'm Neo 4, an experimental rule-based collaborative engine powered by compositional subword bricks, semantic context embeddings, and a rated Order-3 Markov chain.",
-    "Hi there! Ask me anything — I can solve algebra, calculus, and kinematics equations, verify OSASCOMP English grammar, inspect code, or synthesize creative scenes.",
+    "Hi! I'm Neo 4.5, your hybrid neural and symbolic partner inside Folio — ask me anything about code, math, 3D engines, physics, linguistics, or systems design.",
+    "Neo 4.5 pairs tiered quantized Qwen neural models (0.5B, 1.5B, Coder, and 3B on Codespaces) with symbolic solvers, Order-3 Markov chains, and SQLite FTS5 RAG.",
+    "Hi there! Ask me anything — I can solve algebra, derivatives, integrals, matrices, and kinematics, verify OSASCOMP English grammar, inspect workspace files, or synthesize creative scenes.",
     # OSASCOMP & Adjectival Order
     "My OSASCOMP scorer rates every candidate against structured Opinion, Size, Age, Shape, Color, Origin, Material, and Purpose grammar ranks.",
     "English adjectival order follows Opinion, Size, Age, Shape, Color, Origin, Material, and Purpose so phrases sound natural, fluent, and crystal clear.",
     "A sleek small modern spherical cyan digital titanium rendering core obeys every OSASCOMP rank from Opinion through Purpose.",
     "Clean short vintage curved golden Japanese wooden racing chassis illustrates all eight OSASCOMP layers in harmonious order.",
     "When adjacent adjectives violate OSASCOMP rank, Neo validates natural adjectival hierarchy so English phrases stay crystal clear.",
-    "EVO 3D scene specifications define camera angles, ambient lighting, materials, and a nodes array containing geometric primitives like sphere, box, cylinder, torus, and plane.",
+    "EVO 3D scene specifications define camera angles, ambient lighting, materials, and a nodes array containing sculpted geometries like klein, mobius, torusKnot, metaball, gear, helix, and terrain.",
     "When diagnosing EVO 3D viewer schemas, ensure nodes or objects contain valid primitive shapes, materials, and coordinates.",
     "When debugging runtime exceptions or errors, inspect data schemas, provide fallback values, and verify edge cases step by step.",
     # Scale of English & 7.1K World Languages
@@ -603,7 +648,7 @@ DEFAULT_CORPUS_SENTENCES: List[str] = [
     "Near python, def, import, and algorithm, context vectors separate the Python programming language from the constrictor reptile.",
     # Math & Aleph-Zero
     "Mathematics catalogs 400,000 named items and 500,000 definitions, yet by Aleph-Zero its valid symbolic formulas form a countably infinite universe.",
-    "From basic arithmetic, indices, and squares to logarithms, elimination, substitution, quadratic roots, and trigonometry, exact AST rules leave zero guesswork.",
+    "From basic arithmetic, linear and quadratic roots, and simultaneous systems to derivatives, integrals, matrices, and trigonometry, exact AST rules leave zero guesswork.",
     "Arithmetic progressions advance by a constant difference d while geometric progressions scale by a constant ratio r across finite and infinite series.",
     "Probability measures structured uncertainty with combinations comb(n,k), permutations perm(n,k), sample variance, and expectation.",
     "Thin-lens optics relates focal length f, object distance u, and image distance v through 1/f = 1/u + 1/v and magnification M = v/u.",
@@ -614,14 +659,17 @@ DEFAULT_CORPUS_SENTENCES: List[str] = [
     "Spherical and circular hitboxes trigger an elastic impulse whenever center-to-center distance drops below the sum of both radii.",
     "Stop Motion v3 combines damped storyboard camera cuts, bpy-style idLink groups, tactile filters, hitbox collisions, and math-synthesized WebAudio.",
     "Pixel Engine v3 scales up to 512x512 canvases with Bayer4 dithered gradients, mathematical graph plotters, aurora ribbons, stardust, and CRT glow shaders.",
-    "EVO 3D renders PBR materials, vertex gradients, parametric wave surfaces, spring kinematics, and wireframe collision hitboxes in real time.",
+    "EVO 3D renders PBR materials, vertex gradients, parametric wave surfaces, spring kinematics, FABRIK IK chains, and wireframe collision hitboxes in real time.",
     "Three.js Studio compiles interactive WebGL meshes, Blockbench rigged models, voxel sculptures, physics bounce loops, and Box3 wireframe helpers.",
-    # Software Engineering & Architecture
+    # Software Engineering, Systems & Architecture
     "Clean software architecture separates deterministic domain logic, strict input validation, modular state management, and fast reproducible builds.",
     "TypeScript interfaces lock data contracts across client viewers and Express endpoints so schema mismatches fail loudly at compile time.",
     "Python excels at symbolic parsers, numerical computing, rule-based NLP pipelines, and local CLI automation without external API latency.",
     "Every algorithmic solution improves when edge cases, boundary hitboxes, time complexity, and memory layout are verified step by step.",
     "Debugging starts by reproducing the real failure signal, isolating upstream responses from misleading UI wrappers, and testing the live fix end to end.",
+    "GitHub Codespaces give Folio 8 GB RAM and 32 GB storage with native Blender 3.6, Godot 4.3, CMake, Kotlin, Rust, Playwright, and 3B-parameter Neo 4 inference via port 3001.",
+    "Quantized GGUF models with Q4_K_M 4-bit k-quant weights balance strong reasoning quality against tight RAM budgets on CPUs.",
+    "Retrieval-Augmented Generation combines FTS5 BM25 keyword search with exact schema grounding so smaller local LLMs stay accurate without hallucinating APIs.",
     # Astrophysics, Quantum Physics & Computer Science Knowledge
     "A black hole is a region of spacetime where gravity is so strong that nothing, including light and electromagnetic radiation, can escape its event horizon, characterized by its Schwarzschild radius rs = 2GM/c^2.",
     "Dark matter is a form of matter that does not absorb, reflect, or emit light, making it invisible to direct electromagnetic detection yet accounting for roughly 85% of cosmic matter through gravitational lensing and galactic rotation curves.",
@@ -633,6 +681,8 @@ DEFAULT_CORPUS_SENTENCES: List[str] = [
     "Big-O notation characterizes the asymptotic upper bound on an algorithm's execution time or memory consumption as the input size n grows toward infinity.",
     "A compiler transforms source code into executable binaries or bytecode through tokenization, abstract syntax tree parsing, type checking, optimization, and code generation.",
     "The JavaScript event loop facilitates non-blocking asynchronous concurrency on a single thread by continuously processing microtask queues and macrotask phases.",
+    "SQLite FTS5 builds inverted full-text indexes ranked by BM25, enabling sub-millisecond disk-sharded retrieval using minimal RAM.",
+    "Server-Sent Events stream incremental UTF-8 tokens from Express to the browser over a single persistent HTTP response without WebSocket overhead.",
 ]
 
 THINKING_PARAMS: Dict[str, Tuple[int, int]] = {
@@ -1641,6 +1691,60 @@ def try_solve_math_or_physics(prompt: str) -> Optional[Dict[str, Any]]:
                 "answer": f"`f'(x) = {joined}`",
             }
 
+    # 5b. Symbolic Polynomial Integration: integrate ax^n + bx + c [from A to B]
+    integ_m = re.search(
+        r"(?:integrate|integral of|antiderivative of)\s+([0-9xX+\-*/^.\s]+?)(?:\s+from\s+([-+]?\d+(?:\.\d+)?)\s+to\s+([-+]?\d+(?:\.\d+)?))?(?:\s*d[xX])?[?.!]*$",
+        low,
+    )
+    if integ_m:
+        poly_raw = re.sub(r"\bdx$", "", integ_m.group(1).replace(" ", "").replace("*", ""), flags=re.I)
+        terms = re.findall(r"[+-]?[^+-]+", poly_raw)
+        antideriv_terms: List[str] = []
+        coeffs_powers: List[Tuple[float, int]] = []
+        for term in terms:
+            m_t = re.fullmatch(r"([+-]?\d*\.?\d*)x(?:\^(\d+))?", term)
+            if m_t:
+                c_str, exp_str = m_t.group(1), m_t.group(2)
+                c = 1.0 if c_str in ("", "+") else (-1.0 if c_str == "-" else float(c_str))
+                p = int(exp_str) if exp_str else 1
+                np = p + 1
+                nc = c / np
+                coeffs_powers.append((nc, np))
+            elif re.fullmatch(r"[+-]?\d+(?:\.\d+)?", term):
+                nc = float(term)
+                np = 1
+                coeffs_powers.append((nc, np))
+            else:
+                coeffs_powers = []
+                break
+        if coeffs_powers:
+            for nc, np in coeffs_powers:
+                nc_fmt = f"{int(nc)}" if abs(nc - round(nc)) < 1e-9 else f"{nc:.4g}"
+                if nc_fmt == "1" and np >= 1:
+                    nc_fmt = ""
+                elif nc_fmt == "-1" and np >= 1:
+                    nc_fmt = "-"
+                antideriv_terms.append(f"{nc_fmt}x" if np == 1 else f"{nc_fmt}x^{np}")
+            joined = " + ".join(antideriv_terms).replace("+ -", "- ")
+            steps = [f"Applied power rule ∫a·x^n dx = (a/(n+1))·x^(n+1) termwise on `{poly_raw}`"]
+            if integ_m.group(2) is not None and integ_m.group(3) is not None:
+                a_bound = float(integ_m.group(2))
+                b_bound = float(integ_m.group(3))
+                def _eval_anti(xv: float) -> float:
+                    return sum(c * (xv ** p) for c, p in coeffs_powers)
+                def_val = _eval_anti(b_bound) - _eval_anti(a_bound)
+                steps.append(f"Evaluated F({b_bound:g}) - F({a_bound:g}) = {def_val:.6g}")
+                return {
+                    "category": "Symbolic & Definite Integration (∫)",
+                    "steps": steps,
+                    "answer": f"`F(x) = {joined} + C`, definite integral `[{a_bound:g}, {b_bound:g}] = {def_val:.6g}`",
+                }
+            return {
+                "category": "Symbolic Integration (∫)",
+                "steps": steps,
+                "answer": f"`∫({poly_raw}) dx = {joined} + C`",
+            }
+
     # 6. Quadratic solver: ax^2 + bx + c = 0
     quad_match = re.search(
         r"(?:([-+]?\d*\.?\d*)\s*\*?\s*x\s*\^?\s*2)\s*([+-]\s*\d*\.?\d*\s*\*?\s*x)?\s*([+-]\s*\d+\.?\d*)?\s*=\s*0",
@@ -1676,6 +1780,28 @@ def try_solve_math_or_physics(prompt: str) -> Optional[Dict[str, Any]]:
                 "answer": f"`x₁ = {fmt(r1)}`, `x₂ = {fmt(r2)}`",
             }
 
+    # 6b. Linear single-variable equation: ax + b = c
+    lin_target = re.sub(r"^(?:please\s+)?(?:solve|find(?:\s+x)?(?:\s+for)?|calculate)\s+", "", low).replace(" ", "")
+    lin_m = re.search(
+        r"(?:^|[:=,])([-+]?\d*\.?\d*)\s*\*?\s*x\s*([+-]\s*\d+(?:\.\d+)?)?\s*=\s*([-+]?\d+(?:\.\d+)?)(?:\s|$|[?.!])",
+        lin_target,
+    )
+    if lin_m and "y" not in low and "x^" not in low and "x2" not in low:
+        a_s = lin_m.group(1)
+        a_v = 1.0 if a_s in ("", "+") else (-1.0 if a_s == "-" else float(a_s))
+        b_v = float((lin_m.group(2) or "0").replace(" ", ""))
+        c_v = float(lin_m.group(3))
+        if a_v != 0:
+            x_sol = (c_v - b_v) / a_v
+            return {
+                "category": "Linear Equation Algebra",
+                "steps": [
+                    f"Isolate x in {a_v:g}x + ({b_v:g}) = {c_v:g}",
+                    f"x = ({c_v:g} - ({b_v:g})) / {a_v:g}",
+                ],
+                "answer": f"`x = {x_sol:.6g}`",
+            }
+
     # 7. 2x2 Simultaneous Linear Equations (Elimination & Substitution)
     eq_parts = re.findall(
         r"([-+]?\d*\.?\d*)\s*x\s*([+-]\s*\d*\.?\d*)\s*y\s*=\s*([-+]?\d+\.?\d*)",
@@ -1704,6 +1830,107 @@ def try_solve_math_or_physics(prompt: str) -> Optional[Dict[str, Any]]:
             ],
             "answer": f"`x = {x_val:.6g}`, `y = {y_val:.6g}`",
         }
+
+    # 7b. Vector Dot / Cross Product & 2x2 / 3x3 Matrix Determinant
+    if any(k in low for k in ("dot product", "dot ", "cross product", "cross ", "determinant", "det ")):
+        vec_groups = re.findall(r"[\[\(]\s*([-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)+)\s*[\]\)]", low)
+        if ("cross" in low or "dot" in low) and len(vec_groups) >= 2:
+            v1 = [float(n.strip()) for n in vec_groups[0].split(",")]
+            v2 = [float(n.strip()) for n in vec_groups[1].split(",")]
+            if "dot" in low and len(v1) == len(v2):
+                dp = sum(a * b for a, b in zip(v1, v2))
+                return {
+                    "category": "Vector Dot Product",
+                    "steps": [f"Computed u · v for u={v1} and v={v2}"],
+                    "answer": f"`u · v = {dp:.6g}`",
+                }
+            if "cross" in low and len(v1) == 3 and len(v2) == 3:
+                cx = v1[1] * v2[2] - v1[2] * v2[1]
+                cy = v1[2] * v2[0] - v1[0] * v2[2]
+                cz = v1[0] * v2[1] - v1[1] * v2[0]
+                return {
+                    "category": "3D Vector Cross Product",
+                    "steps": [f"Computed u × v for u={v1} and v={v2}"],
+                    "answer": f"`u × v = [{cx:g}, {cy:g}, {cz:g}]`",
+                }
+        if ("determinant" in low or "det" in low) and len(vec_groups) in (2, 3):
+            rows = [[float(n.strip()) for n in g.split(",")] for g in vec_groups]
+            if len(rows) == 2 and all(len(r) == 2 for r in rows):
+                det2 = rows[0][0] * rows[1][1] - rows[0][1] * rows[1][0]
+                return {
+                    "category": "2x2 Matrix Determinant",
+                    "steps": [f"det([[{rows[0][0]:g}, {rows[0][1]:g}], [{rows[1][0]:g}, {rows[1][1]:g}]])"],
+                    "answer": f"`det(A) = {det2:.6g}`",
+                }
+            if len(rows) == 3 and all(len(r) == 3 for r in rows):
+                a, b, c = rows[0]
+                d, e, f = rows[1]
+                g, h, i = rows[2]
+                det3 = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+                return {
+                    "category": "3x3 Matrix Determinant",
+                    "steps": ["Expanded cofactor minors along row 1 of the 3×3 matrix"],
+                    "answer": f"`det(A) = {det3:.6g}`",
+                }
+
+    # 7c. Number Base Conversions (binary / hex / octal / decimal)
+    base_m = re.search(
+        r"(?:convert\s+)?(0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+)\s+(?:to|in|into)\s+(hex|hexadecimal|bin|binary|oct|octal|dec|decimal)\b",
+        low,
+    ) or re.search(
+        r"\b(hex|hexadecimal|bin|binary|oct|octal|dec|decimal)\s+(?:of|for)\s+(0x[0-9a-f]+|0b[01]+|0o[0-7]+|\d+)\b",
+        low,
+    )
+    if base_m:
+        g1, g2 = base_m.group(1), base_m.group(2)
+        num_s, target_base = (g1, g2) if re.match(r"^(?:0[xbo]|\d)", g1) else (g2, g1)
+        try:
+            n_val = int(num_s, 0) if num_s.startswith(("0x", "0b", "0o")) else int(num_s, 10)
+            target_norm = target_base[:3]
+            if target_norm == "hex":
+                res_s = hex(n_val)
+            elif target_norm == "bin":
+                res_s = bin(n_val)
+            elif target_norm == "oct":
+                res_s = oct(n_val)
+            else:
+                res_s = str(n_val)
+            return {
+                "category": "Number Base Conversion",
+                "steps": [f"Parsed `{num_s}` -> decimal `{n_val}`, converted to {target_base}"],
+                "answer": f"`{res_s}` (dec=`{n_val}`, hex=`{hex(n_val)}`, bin=`{bin(n_val)}`)",
+            }
+        except ValueError:
+            pass
+
+    # 7d. Physical & Engineering Unit Conversions
+    unit_m = re.search(
+        r"(?:convert\s+)?([-+]?\d+(?:\.\d+)?)\s*(deg|rad|km|m|cm|mm|mi|ft|in|kg|g|lb|oz|gb|mb|kb|gib|mib|c|f|k)\s+(?:to|in|into)\s+(deg|rad|km|m|cm|mm|mi|ft|in|kg|g|lb|oz|gb|mb|kb|gib|mib|c|f|k)\b",
+        low,
+    )
+    if unit_m:
+        u_val = float(unit_m.group(1))
+        u_from = unit_m.group(2)
+        u_to = unit_m.group(3)
+        converted: Optional[float] = None
+        if u_from in ("c", "f", "k") and u_to in ("c", "f", "k"):
+            c_temp = u_val if u_from == "c" else ((u_val - 32.0) * 5.0 / 9.0 if u_from == "f" else u_val - 273.15)
+            converted = c_temp if u_to == "c" else (c_temp * 9.0 / 5.0 + 32.0 if u_to == "f" else c_temp + 273.15)
+        else:
+            len_m = {"km": 1000.0, "m": 1.0, "cm": 0.01, "mm": 0.001, "mi": 1609.344, "ft": 0.3048, "in": 0.0254}
+            mass_g = {"kg": 1000.0, "g": 1.0, "lb": 453.59237, "oz": 28.349523125}
+            data_b = {"kb": 1e3, "mb": 1e6, "gb": 1e9, "mib": 1024.0 ** 2, "gib": 1024.0 ** 3}
+            ang_r = {"rad": 1.0, "deg": math.pi / 180.0}
+            for grp in (len_m, mass_g, data_b, ang_r):
+                if u_from in grp and u_to in grp:
+                    converted = u_val * grp[u_from] / grp[u_to]
+                    break
+        if converted is not None:
+            return {
+                "category": "Engineering Unit Conversion",
+                "steps": [f"Converted {u_val:g} `{u_from}` -> `{u_to}`"],
+                "answer": f"`{u_val:g} {u_from} = {converted:.6g} {u_to}`",
+            }
 
     # 8. Statistics, A.P., G.P., Variance & Range
     if any(k in low for k in ("variance", "std", "mean", "median", "range", "ap ", "arithmetic progression", "gp ", "geometric progression")):
@@ -2411,28 +2638,102 @@ def _get_free_ram_mb() -> float:
     return 0.0
 
 
-def _discover_tiny_llm(free_mb: Optional[float] = None) -> Tuple[Optional[str], Optional[str]]:
+NEO4_MODEL_CATALOG: List[Dict[str, Any]] = [
+    {
+        "tier": "3b-coder",
+        "filename": "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
+        "min_free_mb": 2800,
+        "role": "coder",
+        "label": "Qwen2.5-Coder 3B Q4_K_M",
+    },
+    {
+        "tier": "3b",
+        "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
+        "min_free_mb": 2800,
+        "role": "general",
+        "label": "Qwen2.5 3B Q4_K_M",
+    },
+    {
+        "tier": "4b",
+        "filename": "Qwen3-4B-Q4_K_M.gguf",
+        "min_free_mb": 3200,
+        "role": "general",
+        "label": "Qwen3 4B Q4_K_M",
+    },
+    {
+        "tier": "coder-1.5b",
+        "filename": "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+        "min_free_mb": 1650,
+        "role": "coder",
+        "label": "Qwen2.5-Coder 1.5B Q4_K_M",
+    },
+    {
+        "tier": "1.5b",
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "min_free_mb": 1650,
+        "role": "general",
+        "label": "Qwen2.5 1.5B Q4_K_M",
+    },
+    {
+        "tier": "1.7b",
+        "filename": "Qwen3-1.7B-Q8_0.gguf",
+        "min_free_mb": 2200,
+        "role": "general",
+        "label": "Qwen3 1.7B Q8_0",
+    },
+    {
+        "tier": "0.5b",
+        "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "min_free_mb": 1100,
+        "role": "general",
+        "label": "Qwen2.5 0.5B Q4_K_M",
+    },
+]
+
+
+def _discover_tiny_llm(
+    free_mb: Optional[float] = None,
+    requested_tier: str = "auto",
+    prefer_coder: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     gguf_env = os.environ.get("FOLIO_TINY_LLM_MODEL", "").strip()
     gguf_path: Optional[str] = gguf_env if (gguf_env and os.path.exists(gguf_env)) else None
     if free_mb is None:
         free_mb = _get_free_ram_mb()
 
+    tier_req = (requested_tier or "auto").strip().lower()
     if not gguf_path:
         models_dir = os.path.join(base_dir, ".folio-data", "models")
-        m_15b = os.path.join(models_dir, "qwen2.5-1.5b-instruct-q4_k_m.gguf")
-        m_05b = os.path.join(models_dir, "qwen2.5-0.5b-instruct-q4_k_m.gguf")
-        if (free_mb <= 0 or free_mb >= 1650) and os.path.exists(m_15b):
-            gguf_path = m_15b
-        elif os.path.exists(m_05b):
-            gguf_path = m_05b
-        elif os.path.exists(m_15b):
-            gguf_path = m_15b
-        elif os.path.isdir(models_dir):
-            for fname in sorted(os.listdir(models_dir)):
-                if fname.endswith(".gguf"):
-                    gguf_path = os.path.join(models_dir, fname)
-                    break
+        if os.path.isdir(models_dir):
+            # 1. Exact tier request if installed and fits RAM (or unknown free_mb)
+            if tier_req not in ("", "auto"):
+                for spec in NEO4_MODEL_CATALOG:
+                    if spec["tier"] == tier_req:
+                        cand = os.path.join(models_dir, spec["filename"])
+                        if os.path.exists(cand) and (free_mb <= 0 or free_mb >= spec["min_free_mb"]):
+                            gguf_path = cand
+                            break
+            # 2. Smart auto selection prioritizing coder model on code/3D prompts, else highest fitting tier
+            if not gguf_path:
+                ranked = sorted(
+                    NEO4_MODEL_CATALOG,
+                    key=lambda s: (
+                        1 if (prefer_coder and s["role"] == "coder") else 0,
+                        s["min_free_mb"],
+                    ),
+                    reverse=True,
+                )
+                for spec in ranked:
+                    cand = os.path.join(models_dir, spec["filename"])
+                    if os.path.exists(cand) and (free_mb <= 0 or free_mb >= spec["min_free_mb"]):
+                        gguf_path = cand
+                        break
+            # 3. Any installed GGUF fallback (smallest/alphabetical if tight RAM)
+            if not gguf_path:
+                ggufs = [f for f in sorted(os.listdir(models_dir)) if f.endswith(".gguf")]
+                if ggufs:
+                    gguf_path = os.path.join(models_dir, ggufs[0])
 
     bin_candidates = [
         os.path.join(base_dir, ".folio-data", "bin", "llama-completion"),
@@ -2445,13 +2746,75 @@ def _discover_tiny_llm(free_mb: Optional[float] = None) -> Tuple[Optional[str], 
     return llama_bin, gguf_path
 
 
+def _try_warm_llama_server(
+    chat_messages: List[Dict[str, str]],
+    max_tokens: int,
+    temperature: float,
+) -> Optional[Tuple[str, str]]:
+    """Use a warm local llama-server daemon (port 8089 or FOLIO_LLAMA_SERVER_URL) to eliminate cold GGUF load latency."""
+    server_url = os.environ.get("FOLIO_LLAMA_SERVER_URL", "http://127.0.0.1:8089/v1/chat/completions").strip()
+    if not server_url:
+        return None
+    payload = {
+        "model": "local-gguf",
+        "messages": chat_messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": 0.9,
+        "repeat_penalty": 1.08,
+    }
+    try:
+        req = urllib.request.Request(
+            server_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Folio-Neo4/4.5"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        content = str(((choices[0].get("message") or {}).get("content") if choices else "") or "").strip()
+        served_model = str(data.get("model") or "llama-server").split("/")[-1]
+        if content:
+            return content, f"{served_model} (warm)"
+    except Exception:
+        return None
+    return None
+
+
+def _build_neo_system_prompt(
+    rag_chunks: List[str],
+    system_instruction: str = "",
+    attachment_context: str = "",
+    workspace_context: str = "",
+    rag_char_limit: int = 500,
+) -> str:
+    context_block = "\n".join(f"- {c[:rag_char_limit]}" for c in rag_chunks[:5] if c and c.strip())
+    sys_parts = [
+        "You are Neo 4.5, a sharp, pragmatic, conversational AI engineer inside Folio Studio.",
+        "Respond directly with accurate, concrete, actionable answers—never emit dry raw bullets or invent APIs outside the context.",
+        "Folio capabilities: EVO 3D (`evo` fenced JSON with `format: \"evo/v1\"`, 33 geometries like klein, mobius, torusKnot, metaball, gear, helix, terrain, ikJoint, FABRIK `ikChains`, modifiers, constraints, `pathFollow`, `softBody`, `forceFields`, `triggers`); Stop Motion v3 (`stopmotion` JSON with `format: \"stopmotion/v3\"`, layers, keyframes, math audio); Pixel Engine v3 (`pixelart` JSON up to 512x512); Hybrid (`liquidmotion`); Three.js Studio (`threejs`); Engine Datasets (`npm run folio -- kb train-datasets`); Codespace 8 GB compute bridge (Blender 3.6, Godot 4.3, CMake, Kotlin, Rust, Playwright, 3B Neo 4).",
+    ]
+    if system_instruction:
+        sys_parts.append(system_instruction[:600])
+    if workspace_context:
+        sys_parts.append(f"Active workspace files:\n{workspace_context[:650]}")
+    if attachment_context:
+        sys_parts.append(f"Attached user context:\n{attachment_context[:1400]}")
+    if context_block:
+        sys_parts.append(f"Authoritative local RAG facts (use naturally without quoting headers):\n{context_block}")
+    return "\n\n".join(sys_parts)
+
+
 def _try_remote_llm(
     user_text: str,
     rag_chunks: List[str],
     history_msgs: Optional[List[Dict[str, str]]] = None,
     system_instruction: str = "",
-    max_tokens: int = 380,
+    max_tokens: int = 520,
     temperature: float = 0.4,
+    attachment_context: str = "",
+    workspace_context: str = "",
 ) -> Optional[Tuple[str, str]]:
     """Zero-local-RAM bridge to any remote OpenAI-compatible or Ollama server with huge RAM/VRAM."""
     remote_url = os.environ.get("FOLIO_REMOTE_LLM_URL", "").strip()
@@ -2460,23 +2823,20 @@ def _try_remote_llm(
     remote_model = os.environ.get("FOLIO_REMOTE_LLM_MODEL", "").strip() or "qwen2.5:14b"
     remote_key = os.environ.get("FOLIO_REMOTE_LLM_KEY", "").strip()
 
-    context_block = "\n".join(f"- {c[:450]}" for c in rag_chunks[:4])
-    sys_parts = [
-        "You are Neo 4 inside Folio v4.2, a sharp, natural, conversational AI engineer.",
-        "Respond clearly and directly in cohesive prose (never sound like dry search snippets).",
-        "Know Folio capabilities accurately: EVO 3D supports 33 geometries (klein, mobius, torusKnot, helix, lathe, metaball, icosahedron, octahedron, gear, terrain, customMesh, ikJoint; supports `geometry`/`shape` aliases — never emit cube-only placeholders), FABRIK ikChains, vertex modifiers (bend/twist/taper/wave/noise/squash/mirror with `speed`), morphTargets, constraints, pathFollow, actionStrips, softBody, top-level & per-node forceFields and triggers, object starfields `{count, radius, color}`, and camera.exposure; Engine Datasets live in `src/data/engineDatasets.ts` and `npm run folio -- kb train-datasets`; Google Cloud deployment uses `gcloud run deploy folio --source . --region us-central1 --allow-unauthenticated --memory 8Gi --cpu 4 --port 3000 --set-env-vars GEMINI_API_KEY=...` or a Compute Engine VM with a 16 GB swapfile.",
-    ]
-    if system_instruction:
-        sys_parts.append(system_instruction[:600])
-    if context_block:
-        sys_parts.append(f"Authoritative local context (use accurately when relevant):\n{context_block}")
+    sys_msg = _build_neo_system_prompt(
+        rag_chunks,
+        system_instruction=system_instruction,
+        attachment_context=attachment_context,
+        workspace_context=workspace_context,
+        rag_char_limit=520,
+    )
 
-    chat_messages: List[Dict[str, str]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-    for hm in (history_msgs or [])[-4:]:
+    chat_messages: List[Dict[str, str]] = [{"role": "system", "content": sys_msg}]
+    for hm in (history_msgs or [])[-8:]:
         role = "assistant" if hm.get("role") == "model" else "user"
         txt = (hm.get("text") or "").strip()
         if txt:
-            chat_messages.append({"role": role, "content": txt[:600]})
+            chat_messages.append({"role": role, "content": txt[:800]})
     chat_messages.append({"role": "user", "content": user_text})
 
     is_ollama = remote_url.rstrip("/").endswith("/api/chat")
@@ -2490,7 +2850,7 @@ def _try_remote_llm(
             "temperature": temperature,
         }
     )
-    headers = {"Content-Type": "application/json", "User-Agent": "Folio-Neo4/4.2"}
+    headers = {"Content-Type": "application/json", "User-Agent": "Folio-Neo4/4.5"}
     if remote_key:
         headers["Authorization"] = f"Bearer {remote_key}"
     try:
@@ -2500,7 +2860,7 @@ def _try_remote_llm(
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if is_ollama:
             content = str((data.get("message") or {}).get("content") or "").strip()
@@ -2519,10 +2879,14 @@ def _try_tiny_local_llm(
     rag_chunks: List[str],
     history_msgs: Optional[List[Dict[str, str]]] = None,
     system_instruction: str = "",
-    max_tokens: int = 220,
+    max_tokens: int = 380,
     temperature: float = 0.35,
+    requested_tier: str = "auto",
+    prefer_coder: bool = False,
+    attachment_context: str = "",
+    workspace_context: str = "",
 ) -> Optional[Tuple[str, str]]:
-    """Remote huge-RAM bridge (0 MB local) or RAM-guarded local quantized GGUF (1.5B / 0.5B)."""
+    """Remote huge-RAM bridge, warm llama-server, or RAM-guarded local quantized GGUF (0.5B / 1.5B / Coder / 3B / 4B)."""
     remote_res = _try_remote_llm(
         user_text,
         rag_chunks,
@@ -2530,6 +2894,8 @@ def _try_tiny_local_llm(
         system_instruction=system_instruction,
         max_tokens=max_tokens,
         temperature=temperature,
+        attachment_context=attachment_context,
+        workspace_context=workspace_context,
     )
     if remote_res:
         return remote_res
@@ -2537,27 +2903,41 @@ def _try_tiny_local_llm(
     free_mb = _get_free_ram_mb()
     if free_mb > 0 and free_mb < 1100:
         return None
-    llama_bin, gguf_path = _discover_tiny_llm(free_mb)
+
+    sys_msg = _build_neo_system_prompt(
+        rag_chunks,
+        system_instruction=system_instruction,
+        attachment_context=attachment_context,
+        workspace_context=workspace_context,
+        rag_char_limit=460,
+    )
+    chat_messages: List[Dict[str, str]] = [{"role": "system", "content": sys_msg}]
+    for hm in (history_msgs or [])[-8:]:
+        role = "assistant" if hm.get("role") == "model" else "user"
+        txt = (hm.get("text") or "").strip()[:520]
+        if txt:
+            chat_messages.append({"role": role, "content": txt})
+    chat_messages.append({"role": "user", "content": user_text})
+
+    # Fast path: warm llama-server when running locally (avoids cold weight load)
+    if (requested_tier or "auto").lower() == "auto":
+        warm_res = _try_warm_llama_server(chat_messages, max_tokens=max_tokens, temperature=temperature)
+        if warm_res:
+            return warm_res
+
+    llama_bin, gguf_path = _discover_tiny_llm(
+        free_mb=free_mb,
+        requested_tier=requested_tier,
+        prefer_coder=prefer_coder,
+    )
     ollama_model = os.environ.get("FOLIO_OLLAMA_MODEL", "").strip()
     if not (llama_bin and gguf_path) and not ollama_model:
         return None
 
-    context_block = "\n".join(f"- {c[:320]}" for c in rag_chunks[:3])
-    sys_parts = [
-        "You are Neo 4, a smart, friendly, conversational assistant inside Folio v4.2.",
-        "Reply directly in natural, cohesive prose like a helpful teammate—never dump raw search-result bullets or invent APIs outside the context.",
-        "EVO 3D includes 33 sculpted geometries (klein, mobius, torusKnot, metaball, gear, helix, terrain, ikJoint — never default to plain cubes), FABRIK ikChains, modifiers, constraints, pathFollow, softBody, top-level forceFields/triggers, Engine Datasets (`kb train-datasets`), and Google Cloud migration via `gcloud run deploy folio --source . --memory 8Gi --cpu 4 --port 3000` or Compute Engine VM with a 16 GB swapfile.",
-    ]
-    if system_instruction:
-        sys_parts.append(system_instruction[:400])
-    if context_block:
-        sys_parts.append(f"Grounding facts (use naturally without quoting headers):\n{context_block}")
-    sys_msg = "\n\n".join(sys_parts)
-
     history_lines: List[str] = []
-    for hm in (history_msgs or [])[-3:]:
+    for hm in (history_msgs or [])[-6:]:
         who = "Assistant" if hm.get("role") == "model" else "User"
-        txt = (hm.get("text") or "").strip()[:260]
+        txt = (hm.get("text") or "").strip()[:420]
         if txt:
             history_lines.append(f"{who}: {txt}")
     user_prompt = (
@@ -2568,6 +2948,8 @@ def _try_tiny_local_llm(
 
     if llama_bin and gguf_path:
         model_label = os.path.basename(gguf_path)
+        threads = str(max(2, min(os.cpu_count() or 2, 6)))
+        ctx_size = "4096" if (free_mb <= 0 or free_mb >= 1800) else "2048"
         try:
             is_completion = os.path.basename(llama_bin).startswith("llama-completion")
             cmd = [
@@ -2581,10 +2963,12 @@ def _try_tiny_local_llm(
                 "--no-perf",
                 "--no-warmup",
                 "-n", str(max_tokens),
-                "-c", "2048",
-                "-t", "2",
+                "-c", ctx_size,
+                "-t", threads,
                 "--temp", str(temperature),
-                "--repeat-penalty", "1.1",
+                "--top-p", "0.9",
+                "--min-p", "0.05",
+                "--repeat-penalty", "1.08",
             ]
             if not is_completion:
                 cmd = [
@@ -2592,8 +2976,8 @@ def _try_tiny_local_llm(
                     "-m", gguf_path,
                     "-p", f"{sys_msg}\n\n{user_prompt}\nAssistant:",
                     "-n", str(max_tokens),
-                    "--ctx-size", "2048",
-                    "--threads", "2",
+                    "--ctx-size", ctx_size,
+                    "--threads", threads,
                     "--no-display-prompt",
                 ]
             proc = subprocess.run(
@@ -2601,10 +2985,10 @@ def _try_tiny_local_llm(
                 stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
-                timeout=55,
+                timeout=85,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                cleaned = re.sub(r"(\[end of text\]|<\|im_end\|>|<\|endoftext\|>)", "", proc.stdout).strip()
+                cleaned = re.sub(r"(\[end of text\]|<\|im_end\|>|<\|endoftext\|>|<think>[\s\S]*?</think>)", "", proc.stdout).strip()
                 if cleaned:
                     return cleaned, model_label
         except Exception:
@@ -2617,7 +3001,7 @@ def _try_tiny_local_llm(
                 stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
-                timeout=30,
+                timeout=35,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip(), f"ollama:{ollama_model}"
@@ -2675,12 +3059,24 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
     messages = payload.get("messages") or []
     user_text = ""
     attachments_summary: List[str] = []
+    attachment_chunks: List[str] = []
     for msg in reversed(messages):
         if msg.get("role") == "user":
             user_text = str(msg.get("text") or "").strip()
             for att in msg.get("attachments") or []:
-                attachments_summary.append(str(att.get("name") or "attachment"))
+                att_name = str(att.get("name") or "attachment")
+                att_mime = str(att.get("mimeType") or "")
+                attachments_summary.append(att_name)
+                txt_c = str(att.get("textContent") or "").strip()
+                if txt_c:
+                    attachment_chunks.append(f"[{att_name} ({att_mime})]:\n{txt_c[:900]}")
             break
+
+    workspace_files = payload.get("workspaceFiles") or []
+    workspace_context = ""
+    if isinstance(workspace_files, list) and workspace_files:
+        workspace_context = ", ".join(str(f) for f in workspace_files[:25])
+    attachment_context = "\n\n".join(attachment_chunks)
 
     history_msgs: List[Dict[str, str]] = []
     for msg in messages[:-1]:
@@ -2689,11 +3085,13 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
             history_msgs.append({"role": str(msg.get("role") or "user"), "text": t})
         if 8 <= len(t) <= 300 and msg.get("role") == "user":
             brain.learn(t)
-    history_msgs = history_msgs[-5:]
+    history_msgs = history_msgs[-8:]
 
     neo_mode = "rule" if str(payload.get("neoMode") or payload.get("neo_mode") or "llm").lower() == "rule" else "llm"
+    requested_tier = str(payload.get("neoTier") or payload.get("neo_tier") or "auto").strip().lower()
     thinking_mode = str(payload.get("thinkingMode") or payload.get("thinking_mode") or "medium").lower()
     beam_width, ctx_radius = THINKING_PARAMS.get(thinking_mode, (5, 3))
+    llm_max_tokens = {"minimal": 240, "low": 360, "medium": 520, "high": 760, "deep": 1024}.get(thinking_mode, 520)
     semantic_enabled = payload.get("semanticEngineEnabled", payload.get("semantic_engine", True))
     entropic_enabled = bool(payload.get("entropicAuditorEnabled", payload.get("entropic_auditor", False)))
     meta_enabled = bool(payload.get("metaScriptingEnabled", payload.get("meta_scripting", False)))
@@ -2701,6 +3099,16 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
     safety_filters = payload.get("safetyFilters") or payload.get("safety_filters") or {}
     system_instruction = str(payload.get("systemInstruction") or payload.get("system_instruction") or "").strip()
     custom_tools = payload.get("customTools") or payload.get("custom_tools") or []
+
+    low_probe = user_text.lower()
+    is_coding_prompt = bool(
+        re.search(
+            r"\b(code|python|typescript|ts|javascript|js|react|html|css|rust|kotlin|c\+\+|cmake|godot|blender|evo|stopmotion|pixelart|threejs|liquidmotion|json|sql|shader|glsl|algorithm|function|class|script|bug|fix|refactor)\b",
+            low_probe,
+        )
+    )
+    used_backend = f"rule-ai:{thinking_mode}"
+    used_model_name = "neo-4.5-symbolic"
 
     safety_block = check_safety(user_text, safety_filters)
     if safety_block:
@@ -2717,7 +3125,7 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(plugin_res, dict) and plugin_res.get("text"):
                 return {
                     "ok": True,
-                    "thoughts": f"• Handled by Neo 4 plugin: `{plugin_name}`",
+                    "thoughts": f"• Handled by Neo 4.5 plugin: `{plugin_name}`",
                     "text": str(plugin_res["text"]),
                 }
         except Exception:
@@ -2739,7 +3147,7 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
         else ""
     )
     cot_lines: List[str] = [
-        f"• Neo 4 CoT Engine | mode={neo_mode.upper()} | thinking={thinking_mode} (beam={beam_width}, radius=±{ctx_radius}){kb_summary}",
+        f"• Neo 4.5 Hybrid Engine | mode={neo_mode.upper()} | tier={requested_tier} | thinking={thinking_mode} (beam={beam_width}, radius=±{ctx_radius}){kb_summary}",
         f"• Local Corpus={len(DEFAULT_CORPUS_SENTENCES) + len(brain.learned_facts)} | Slang/Shortcuts={len(brain.slang_map)} | Polysemes={len(SENSE_ANCHORS)} | OSASCOMP Adjectives={len(ADJECTIVE_LEXICON)}",
         f"• Semantic Engine={'ON' if semantic_enabled else 'OFF'} | Entropic Auditor={'ON' if entropic_enabled else 'OFF'} | Meta Scripting={'ON' if meta_enabled else 'OFF'}",
     ]
@@ -2762,6 +3170,8 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
         cot_lines.append(f"• System instruction respected ({len(system_instruction)} chars)")
     if attachments_summary:
         cot_lines.append(f"• Context attachments detected: {', '.join(attachments_summary)}")
+    if workspace_context:
+        cot_lines.append(f"• Active workspace files indexed: {len(workspace_files)} item(s)")
     if custom_tools:
         cot_lines.append(f"• Active studio functions registered: {len(custom_tools)}")
 
@@ -2950,14 +3360,20 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                     rag_for_llm,
                     history_msgs=history_msgs,
                     system_instruction=system_instruction,
-                    max_tokens=200,
+                    max_tokens=llm_max_tokens,
                     temperature=0.3,
+                    requested_tier=requested_tier,
+                    prefer_coder=is_coding_prompt,
+                    attachment_context=attachment_context,
+                    workspace_context=workspace_context,
                 )
                 if neo_mode != "rule"
                 else None
             )
             if llm_out:
                 body_text, used_model = llm_out
+                used_backend = "neural-llm"
+                used_model_name = used_model
                 cot_lines.append(f"• Natural conversational synthesis via {used_model}")
             else:
                 paragraphs: List[str] = []
@@ -3156,14 +3572,20 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                         [f"{h['title']}: {h['text']}" for h in doc_hits],
                         history_msgs=history_msgs,
                         system_instruction=system_instruction,
-                        max_tokens=240,
+                        max_tokens=llm_max_tokens,
                         temperature=0.2,
+                        requested_tier=requested_tier,
+                        prefer_coder=is_coding_prompt,
+                        attachment_context=attachment_context,
+                        workspace_context=workspace_context,
                     )
                     if neo_mode != "rule"
                     else None
                 )
                 if llm_out:
                     body_text, used_model = llm_out
+                    used_backend = "neural-llm+docs-rag"
+                    used_model_name = used_model
                     cot_lines.append(f"• Conversational synthesis via {used_model} + disk-backed Folio Docs RAG")
                 else:
                     top = doc_hits[0]
@@ -3177,34 +3599,66 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                     lines_out.append("\n*Tip: You can also inspect complete documentation and live schemas directly in the in-app **Docs & SDK Hub** or via `npm run folio -- docs`.*")
                     body_text = "\n".join(lines_out)
             else:
-                retrieved = brain.retrieve_relevant_corpus(user_text, top_k=3)
-                has_grounding = bool(retrieved)
+                retrieved = brain.retrieve_relevant_corpus(user_text, top_k=4)
+                disk_hits = brain.search_knowledge_fts(user_text, limit=3)
+                rag_combo = [*(retrieved or []), *(f"[{d['source']}] {d['text']}" for d in disk_hits)]
+                has_grounding = bool(rag_combo)
                 llm_out = (
                     _try_tiny_local_llm(
                         user_text,
-                        retrieved or [],
+                        rag_combo,
                         history_msgs=history_msgs,
                         system_instruction=system_instruction,
-                        max_tokens=220,
+                        max_tokens=llm_max_tokens,
                         temperature=0.35,
+                        requested_tier=requested_tier,
+                        prefer_coder=is_coding_prompt,
+                        attachment_context=attachment_context,
+                        workspace_context=workspace_context,
                     )
                     if neo_mode != "rule"
                     else None
                 )
                 if llm_out:
                     body_text, used_model = llm_out
+                    used_backend = "neural-llm+rag"
+                    used_model_name = used_model
                     cot_lines.append(f"• Conversational synthesis via {used_model}")
                 else:
-                    body_text = "\n".join(f"- {r}" for r in retrieved)
+                    body_text = "\n".join(f"- {r}" for r in (rag_combo[:4] or ["No direct match found in local corpus."]))
         elif re.search(r"\b(chrono|singularity|manifold|klein|mobius|torusknot|metaball|evo|stopmotion|stop-motion|liquidmotion|hybrid|pixel|sprite|hitbox|collision|godot|cmake|kotlin|mod|svg)\b", low) or (
             re.search(r"\b(render|animate|draw|create|build|make|write|generate|synthesize|spawn)\b", low)
             and re.search(r"\b(3d|three\.?js|ik|robot|scene|shape|sculpture)\b", low)
-        ) or (
-            neo_mode == "rule" and re.search(r"\b(write|code|function|script|python|typescript|three\.?js|algorithm|sort|search|markov)\b", low)
-        ):
+        ) or re.search(r"\b(write|code|function|script|python|typescript|three\.?js|algorithm|sort|search|markov|rust|shader|glsl)\b", low):
             has_grounding = True
-            body_text, synth_note = synthesize_creative_or_code(user_text, low, thinking_mode, pure_code)
-            cot_lines.append(f"• {synth_note}")
+            llm_creative_out = None
+            if neo_mode != "rule":
+                doc_hits = brain.search_folio_docs(user_text, limit=2) if brain.folio_docs_kb else []
+                disk_hits = brain.search_knowledge_fts(user_text, limit=3)
+                rag_creative = [
+                    *(f"[{dh['category']}] {dh['title']}: {dh['text'][:380]}" for dh in doc_hits),
+                    *(f"[{d['source']}] {d['text'][:320]}" for d in disk_hits),
+                ]
+                llm_creative_out = _try_tiny_local_llm(
+                    user_text,
+                    rag_creative,
+                    history_msgs=history_msgs,
+                    system_instruction=system_instruction,
+                    max_tokens=max(llm_max_tokens, 640),
+                    temperature=0.25,
+                    requested_tier=requested_tier,
+                    prefer_coder=True,
+                    attachment_context=attachment_context,
+                    workspace_context=workspace_context,
+                )
+            if llm_creative_out:
+                body_text, used_model = llm_creative_out
+                used_backend = "neural-llm-coder"
+                used_model_name = used_model
+                cot_lines.append(f"• Neural code/scene synthesis via {used_model} + Engine Dataset RAG")
+            else:
+                body_text, synth_note = synthesize_creative_or_code(user_text, low, thinking_mode, pure_code)
+                cot_lines.append(f"• {synth_note}")
         else:
             topic_tokens = {
                 t.lower()
@@ -3213,21 +3667,33 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
             }
             retrieved = brain.retrieve_relevant_corpus(user_text, top_k=3)
             disk_hits = brain.search_knowledge_fts(user_text, limit=3)
-            has_grounding = bool(senses or retrieved or disk_hits or shortcut_notes)
+            doc_hits = brain.search_folio_docs(user_text, limit=2) if brain.folio_docs_kb else []
+            has_grounding = bool(senses or retrieved or disk_hits or doc_hits or shortcut_notes)
+            rag_general = [
+                *(f"[{dh['category']}] {dh['title']}: {dh['text']}" for dh in doc_hits),
+                *(retrieved or []),
+                *(f"[{d['source']}] {d['text']}" for d in disk_hits),
+            ]
             llm_out = (
                 _try_tiny_local_llm(
                     user_text,
-                    [*(retrieved or []), *(f"[{d['source']}] {d['text']}" for d in disk_hits)],
+                    rag_general,
                     history_msgs=history_msgs,
                     system_instruction=system_instruction,
-                    max_tokens=240,
-                    temperature=0.45,
+                    max_tokens=llm_max_tokens,
+                    temperature=0.4,
+                    requested_tier=requested_tier,
+                    prefer_coder=is_coding_prompt,
+                    attachment_context=attachment_context,
+                    workspace_context=workspace_context,
                 )
                 if neo_mode != "rule"
                 else None
             )
             if llm_out:
                 body_text, used_model = llm_out
+                used_backend = "neural-llm+rag"
+                used_model_name = used_model
                 cot_lines.append(f"• Natural conversational synthesis via {used_model} + Disk RAG")
             elif neo_mode != "rule":
                 if re.search(r"\b(write|code|function|script|python|typescript|three\.?js|algorithm|sort|search|markov)\b", low):
@@ -3235,13 +3701,15 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                     cot_lines.append(f"• {synth_note}")
                 else:
                     paragraphs_llm: List[str] = []
+                    if doc_hits:
+                        paragraphs_llm.append(f"**{doc_hits[0]['title']}**\n{doc_hits[0]['text']}")
                     if disk_hits:
                         paragraphs_llm.append(disk_hits[0]["text"])
                     if retrieved and (not disk_hits or retrieved[0] != disk_hits[0]["text"]):
                         paragraphs_llm.append(retrieved[0])
                     if not paragraphs_llm:
                         paragraphs_llm.append(
-                            "Local Neural LLM is currently cooling down or below RAM threshold, and no rule-based Markov filler was emitted. Try again in a moment, connect a Remote Huge-RAM LLM (`FOLIO_REMOTE_LLM_URL`), or toggle Neo 4 to **Rule AI**."
+                            "Local Neural LLM is currently cooling down or below RAM threshold, and no rule-based Markov filler was emitted. Install/upgrade the local GGUF in **System Health**, route to your **8 GB GitHub Codespace**, or toggle Neo 4 to **Rule AI**."
                         )
                     body_text = "\n\n".join(paragraphs_llm)
                     cot_lines.append("• Neural LLM mode guarded fallback (Markov baby-words suppressed)")
@@ -3276,7 +3744,7 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "```json\n"
                         + json.dumps(
                             {
-                                "engine": "neo-4.2",
+                                "engine": "neo-4.5",
                                 "thinkingMode": thinking_mode,
                                 "senses": senses,
                                 "retrieved": retrieved,
@@ -3312,6 +3780,13 @@ def generate_neo4_response(payload: Dict[str, Any]) -> Dict[str, Any]:
         "thoughts": "\n".join(cot_lines),
         "text": body_text,
         "audit": audit,
+        "engineMeta": {
+            "version": "4.5",
+            "mode": neo_mode,
+            "tier": requested_tier,
+            "backend": used_backend,
+            "model": used_model_name,
+        },
     }
 
 
@@ -3345,10 +3820,25 @@ def run_selftest() -> int:
     assert opt and "M = 3" in opt["answer"], opt
     deriv = try_solve_math_or_physics("derivative of 3x^3 - 2x^2 + 5x - 7")
     assert deriv and "9x^2" in deriv["answer"], deriv
+    integ = try_solve_math_or_physics("integrate 3x^2 - 4x + 5 from 0 to 2")
+    assert integ and "x^3" in integ["answer"] and "10" in integ["answer"], integ
+    lin = try_solve_math_or_physics("4x - 7 = 13")
+    assert lin and "x = 5" in lin["answer"], lin
+    dot = try_solve_math_or_physics("dot product of [1, 2, 3] and [4, 5, 6]")
+    assert dot and "32" in dot["answer"], dot
+    cross = try_solve_math_or_physics("cross product of [1, 0, 0] and [0, 1, 0]")
+    assert cross and "[0, 0, 1]" in cross["answer"], cross
+    det3 = try_solve_math_or_physics("det [[1, 2, 3], [0, 4, 5], [1, 0, 6]]")
+    assert det3 and "22" in det3["answer"], det3
+    hex_c = try_solve_math_or_physics("convert 255 to hex")
+    assert hex_c and "0xff" in hex_c["answer"], hex_c
+    unit_c = try_solve_math_or_physics("convert 100 c to f")
+    assert unit_c and "212" in unit_c["answer"], unit_c
     hit = try_solve_math_or_physics("aabb hitbox 0 0 10 10 vs 5 5 10 10")
     assert hit and "True" in hit["answer"], hit
     consts = try_solve_math_or_physics("compute pi and euler e to 50 digits")
     assert consts and consts["answer"].count("3.1415926535") == 1, consts
+    assert len(NEO4_MODEL_CATALOG) >= 6, NEO4_MODEL_CATALOG
 
     # 5. Creative EVO synthesis + Chrono-Singularity Manifold + Linguistic Research + Entropic Auditor
     evo_res = generate_neo4_response({

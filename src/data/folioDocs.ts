@@ -42,7 +42,7 @@ Key Principles for Model Accuracy:
 - Gemini 4 Series: \`flash-4\`, \`hydrogen-4-fast\`, \`hydrogen-4-balanced\`, \`hydrogen-4-deep\` (\`gemini-4-hydrogen\`), plus \`neon-4\` (\`gemini-4-neon\`), \`carbon-4\` (\`gemini-4-carbon\`), and \`argon-4\` (\`gemini-4-argon\`, Paid).
 - Gemini 3 Series & Live: \`flash-3.8\` (\`gemini-3.8-flash\`), \`flash-lite-3.1\` (\`gemini-3.1-flash-lite\`), \`omni-flash-1.2\` (\`gemini-omni-1.2-flash\`), and \`live-extended-3.8\` (\`gemini-3.8-live-extended-thinking\` via Live API with \`Behavior.NON_BLOCKING\` async tool calling).
 - Gemma Open Models: \`gemma-4-31b\` (\`gemma-4-31b-it\`) and \`gemma-4-26b\` (\`gemma-4-26b-a4b-it\`).
-- Local & Remote Hybrid (\`neo-4\`): Switchable directly in the model dropdown between \`LLM\` mode ("When using LLM it's smarter" — runs local quantized Qwen2.5 1.5B/0.5B GGUFs via \`llama.cpp\` or offloads 0 MB local RAM to \`FOLIO_REMOTE_LLM_URL\`) and \`Rule AI\` mode ("When using rule-based Markov chains 🥀" — deterministic OSASCOMP + Markov + AST solver).
+- Local & Remote Hybrid (\`neo-4\` · **Neo 4.5**): Switchable in the model dropdown between \`LLM\` mode (tiered quantized Qwen2.5 \`0.5B\` / \`1.5B\` / \`Coder 1.5B\` / \`3B\` / \`Coder 3B\` via warm \`llama-server\` or \`llama-completion\`, auto-offloading \`3B\` tiers to your 8 GB GitHub Codespace bridge or \`FOLIO_REMOTE_LLM_URL\`) and \`Rule AI\` mode (deterministic OSASCOMP + Markov chains + symbolic definite integrals, linear algebra, matrices, and physics unit conversions).
 - Image Synthesis (\`nano-banana-lite\`): Direct image generation (\`gemini-3.1-flash-lite-image\`).`,
   },
   {
@@ -195,7 +195,7 @@ Math Audio Synth (\`audio\` block):
 
 Commands:
 - \`folio status\` / \`folio doctor\`: Checks live host/cgroup RAM availability, disk free space, Node/Python/FFmpeg/Blender/Godot/CMake/Kotlin availability, Neo 4 DB stats, and active backup snapshots.
-- \`folio setup-llm\`: Safely installs \`llama.cpp\` (\`llama-completion\`) + \`Qwen2.5-0.5B-Instruct Q4_K_M\` sequentially with RAM guards (skips cleanly if already installed).
+- \`folio setup-llm [--tier auto|0.5b|1.5b|coder-1.5b|3b|3b-coder]\`: Installs \`llama.cpp\` (\`llama-completion\` + \`llama-server\`) and the requested Qwen2.5 GGUF tier sequentially with RAM guards (also refreshes \`folio_docs.db\` and dataset trigrams).
 - \`folio docs [query]\`: Lists or searches Folio documentation sections.
 - \`folio changelog [version]\`: Prints the complete Folio changelog (\`v3.5\` through \`${FOLIO_CURRENT_VERSION}\`).
 - \`folio sdk [ts|python]\`: Displays TypeScript and Python SDK usage guides.

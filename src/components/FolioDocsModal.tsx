@@ -25,7 +25,8 @@ import {
   searchEngineDatasets,
 } from '../data/engineDatasets';
 import { FOLIO_DOCS_SECTIONS, FolioDocSection, searchFolioDocs } from '../data/folioDocs';
-import { ConversationThread } from '../types/chat';
+import { NEO_TIER_OPTIONS } from '../data/presets';
+import { ConversationThread, NeoTierId } from '../types/chat';
 
 export type DocsTabId = 'docs' | 'datasets' | 'cli' | 'sdk' | 'changelog' | 'health';
 
@@ -55,12 +56,23 @@ interface SystemHealthResponse {
     tinyLlmMinFreeMb: number;
   };
   tinyLocalLlm?: {
+    engineVersion?: string;
     installed: boolean;
     binaryPath: string | null;
+    warmServerAvailable?: boolean;
     modelName: string | null;
     modelSizeBytes: number;
     modelSizeHuman: string | null;
-    availableModels?: Array<{ name: string; sizeBytes: number; sizeHuman: string }>;
+    recommendedTier?: NeoTierId;
+    supportedTiers?: Array<{
+      id: string;
+      label: string;
+      approxSizeHuman: string;
+      minFreeMb: number;
+      installed: boolean;
+    }>;
+    availableModels?: Array<{ name: string; sizeBytes: number; sizeHuman: string; tier?: string }>;
+    codespaceOffloadReady?: boolean;
   };
   remoteLlm?: {
     configured: boolean;
@@ -122,6 +134,7 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
   const [creatingBackup, setCreatingBackup] = useState(false);
   const [restoringBackupFile, setRestoringBackupFile] = useState<string | null>(null);
   const [restoringLlm, setRestoringLlm] = useState(false);
+  const [selectedLlmTier, setSelectedLlmTier] = useState<NeoTierId>('auto');
   const [restoreLlmNotice, setRestoreLlmNotice] = useState<string | null>(null);
   const [backupLabel, setBackupLabel] = useState('manual');
   const [backupNotice, setBackupNotice] = useState<string | null>(null);
@@ -311,18 +324,40 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
     }
   };
 
-  const handleRestoreLlm = async () => {
+  const handleRestoreLlm = async (target: 'local' | 'codespace' = 'local') => {
     if (restoringLlm) return;
     setRestoringLlm(true);
-    setRestoreLlmNotice('Checking RAM & streaming missing Local LLM / Docs to disk...');
+    const tierToInstall =
+      target === 'codespace' && selectedLlmTier === 'auto' ? '3b' : selectedLlmTier;
+    setRestoreLlmNotice(
+      target === 'codespace'
+        ? `Waking 8 GB Codespace & installing Neo 4.5 (${tierToInstall})...`
+        : `Checking RAM & streaming Neo 4.5 (${tierToInstall}) + Docs to disk...`
+    );
     try {
-      const res = await fetch('/api/system/restore-llm', { method: 'POST' });
-      const json = (await res.json()) as { ok: boolean; actions?: string[]; error?: string };
+      const res = await fetch('/api/system/restore-llm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tier: tierToInstall, target }),
+      });
+      const json = (await res.json()) as {
+        ok: boolean;
+        actions?: string[];
+        modelName?: string;
+        tier?: string;
+        codespaceName?: string;
+        error?: string;
+      };
       if (json.ok) {
-        setRestoreLlmNotice(`Ready: ${(json.actions || ['Verified']).join(' · ')}`);
+        const where = json.codespaceName ? ` on ${json.codespaceName}` : '';
+        const detail =
+          json.actions && json.actions.length > 0
+            ? json.actions.join(' · ')
+            : json.modelName || json.tier || 'Verified';
+        setRestoreLlmNotice(`Ready${where}: ${detail}`);
         void fetchSystemData();
       } else {
-        setRestoreLlmNotice(json.error || 'Failed to restore Local LLM.');
+        setRestoreLlmNotice(json.error || 'Failed to install/upgrade Neo 4.5 tier.');
       }
     } catch {
       setRestoreLlmNotice('Failed to contact restore-llm endpoint.');
@@ -899,7 +934,7 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
                         </span>
                       </div>
                       <div className="flex justify-between">
-                        <span>Tiny Local LLM (&gt;={health.thresholds.tinyLlmMinFreeMb}MB)</span>
+                        <span>Neo 4.5 Local LLM (&gt;={health.thresholds.tinyLlmMinFreeMb}MB)</span>
                         <span className={health.thresholds.canRunTinyLlm ? 'text-emerald-500' : 'text-amber-500'}>
                           {health.tinyLocalLlm?.installed
                             ? health.thresholds.canRunTinyLlm
@@ -911,13 +946,20 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
                       {health.tinyLocalLlm?.installed && (
                         <div className="text-[10.5px] text-neutral-500 truncate pt-0.5">
                           Active: {health.tinyLocalLlm.modelName} ({health.tinyLocalLlm.modelSizeHuman})
+                          {health.tinyLocalLlm.warmServerAvailable ? ' · llama-server ready' : ''}
                         </div>
                       )}
                       {health.tinyLocalLlm?.availableModels && health.tinyLocalLlm.availableModels.length > 1 && (
                         <div className="text-[10px] text-neutral-500 truncate">
-                          Tiers: {health.tinyLocalLlm.availableModels.map((m) => m.name.replace('qwen2.5-', '').replace('-instruct-q4_k_m.gguf', '')).join(' · ')}
+                          Installed Tiers: {health.tinyLocalLlm.availableModels.map((m) => m.tier || m.name.replace('qwen2.5-', '').replace('-instruct-q4_k_m.gguf', '')).join(' · ')}
                         </div>
                       )}
+                      <div className="flex justify-between pt-0.5">
+                        <span>8 GB Codespace Offload</span>
+                        <span className={health.tinyLocalLlm?.codespaceOffloadReady ? 'text-emerald-500' : 'text-neutral-500'}>
+                          {health.tinyLocalLlm?.codespaceOffloadReady ? 'AUTO-READY (3B)' : 'LOCAL ONLY'}
+                        </span>
+                      </div>
                       <div className="flex justify-between pt-0.5">
                         <span>Remote Huge-RAM Bridge</span>
                         <span className={health.remoteLlm?.configured ? 'text-emerald-500' : 'text-neutral-500'}>
@@ -925,21 +967,44 @@ export const FolioDocsModal: React.FC<FolioDocsModalProps> = ({
                         </span>
                       </div>
                       <div className="text-[10px] text-neutral-500 leading-snug pt-0.5">
-                        4,096 MB host cap (0 swap). Offload large models with 0 MB local RAM via{' '}
-                        <code>FOLIO_REMOTE_LLM_URL</code> or cloud models.
+                        Recommended local tier: <code>{health.tinyLocalLlm?.recommendedTier || 'auto'}</code>. Heavy 3B tiers auto-offload to your 8 GB Codespace or{' '}
+                        <code>FOLIO_REMOTE_LLM_URL</code>.
                       </div>
                     </div>
 
-                    <div className="pt-2 border-t border-neutral-200/70 dark:border-white/10 space-y-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void handleRestoreLlm()}
-                        disabled={restoringLlm}
-                        className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-700 dark:text-sky-300 text-[11px] font-bold transition-colors disabled:opacity-50"
+                    <div className="pt-2 border-t border-neutral-200/70 dark:border-white/10 space-y-2">
+                      <select
+                        value={selectedLlmTier}
+                        onChange={(e) => setSelectedLlmTier(e.target.value as NeoTierId)}
+                        aria-label="Select Neo 4.5 model tier"
+                        className="w-full h-8 rounded-xl border border-neutral-200 dark:border-white/15 bg-neutral-50 dark:bg-[#141519] px-2.5 text-[11px] font-mono text-[#0d0d0d] dark:text-white"
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 ${restoringLlm ? 'animate-spin' : ''}`} />
-                        <span>{restoringLlm ? 'Restoring Local LLM & Docs...' : 'Restore Local LLM & Docs'}</span>
-                      </button>
+                        {NEO_TIER_OPTIONS.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleRestoreLlm('local')}
+                          disabled={restoringLlm}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-700 dark:text-sky-300 text-[11px] font-bold transition-colors disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${restoringLlm ? 'animate-spin' : ''}`} />
+                          <span>{restoringLlm ? 'Working...' : 'Install Locally'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRestoreLlm('codespace')}
+                          disabled={restoringLlm}
+                          className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/30 text-violet-700 dark:text-violet-300 text-[11px] font-bold transition-colors disabled:opacity-50"
+                        >
+                          <Cpu className="w-3.5 h-3.5" />
+                          <span>Upgrade Codespace</span>
+                        </button>
+                      </div>
                       {restoreLlmNotice && (
                         <div className="text-[10.5px] font-mono text-sky-700 dark:text-sky-300 leading-snug">
                           {restoreLlmNotice}

@@ -31,6 +31,7 @@ import {
 import {
   FontPresetId,
   ModelChoiceId,
+  NeoTierId,
   RetentionMode,
   SafetyFiltersConfig,
   TriModelConfig,
@@ -38,6 +39,7 @@ import {
 import {
   DEFAULT_TRI_MODEL_CONFIG,
   MODEL_OPTIONS,
+  NEO_TIER_OPTIONS,
   RETENTION_OPTIONS,
   areSafetyFiltersDefault,
   getModelOption,
@@ -92,6 +94,8 @@ interface ChatHeaderProps {
   onOpenAccount?: () => void;
   neoMode?: 'llm' | 'rule';
   onChangeNeoMode?: (mode: 'llm' | 'rule') => void;
+  neoTier?: NeoTierId;
+  onChangeNeoTier?: (tier: NeoTierId) => void;
 }
 
 export const ChatHeader: React.FC<ChatHeaderProps> = ({
@@ -140,6 +144,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onOpenAccount,
   neoMode = 'llm',
   onChangeNeoMode,
+  neoTier = 'auto',
+  onChangeNeoTier,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [studiosOpen, setStudiosOpen] = useState(false);
@@ -341,13 +347,13 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                   const isNeo4 = option.id === 'neo-4';
                   const displayName = isNeo4
                     ? neoMode === 'llm'
-                      ? 'Neo 4 (Neural LLM)'
-                      : 'Neo 4 (Rule AI)'
+                      ? 'Neo 4.5 (Neural LLM)'
+                      : 'Neo 4.5 (Rule AI)'
                     : option.name;
                   const displayDesc = isNeo4
                     ? neoMode === 'llm'
-                      ? "When using LLM it's smarter"
-                      : 'When using rule-based Markov chains 🥀'
+                      ? 'Qwen2.5 (0.5B–3B Codespace) + sharded KB & math solver'
+                      : 'Deterministic Rule AI, calculus & Markov chains 🥀'
                     : option.description;
 
                   return (
@@ -442,8 +448,35 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                 </button>
                               </div>
                             </div>
+                            {neoMode === 'llm' && onChangeNeoTier && (
+                              <div className="mb-1.5 pt-0.5">
+                                <div className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400 mb-1">
+                                  Model Tier (CS = 8 GB Codespace Offload):
+                                </div>
+                                <div className="grid grid-cols-3 gap-1">
+                                  {NEO_TIER_OPTIONS.map((t) => {
+                                    const activeTier = neoTier === t.id;
+                                    return (
+                                      <button
+                                        key={t.id}
+                                        type="button"
+                                        title={t.description}
+                                        onClick={() => onChangeNeoTier(t.id)}
+                                        className={`px-1.5 py-1 rounded-md text-[10px] font-mono font-semibold border transition-colors truncate ${
+                                          activeTier
+                                            ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                            : 'border-neutral-200/80 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10'
+                                        }`}
+                                      >
+                                        {t.shortLabel}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
                             <div className="flex items-center justify-between text-[10px] text-neutral-500 dark:text-neutral-400 pt-0.5">
-                              <span>Remote Huge-RAM Bridge:</span>
+                              <span>Manage GGUF &amp; Codespace Bridge:</span>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -452,7 +485,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                                 }}
                                 className="font-mono text-sky-500 hover:underline"
                               >
-                                Open RAM &amp; Remote ↗
+                                RAM &amp; Tiers ↗
                               </button>
                             </div>
                           </div>

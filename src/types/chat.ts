@@ -22,6 +22,8 @@ export type ThinkingMode = 'minimal' | 'low' | 'medium' | 'high' | 'deep';
 
 export type NeoMode = 'llm' | 'rule';
 
+export type NeoTierId = 'auto' | '0.5b' | '1.5b' | 'coder-1.5b' | '3b' | '3b-coder';
+
 export interface EntropicAuditReport {
   shannonEntropyBits: number;
   lexicalDiversityTTR: number;
@@ -172,6 +174,7 @@ export interface ConversationThread {
   modelId: ModelChoiceId;
   autoFallback: boolean;
   neoMode?: NeoMode;
+  neoTier?: NeoTierId;
   thinkingMode?: ThinkingMode;
   entropicAuditorEnabled?: boolean;
   semanticEngineEnabled?: boolean;
