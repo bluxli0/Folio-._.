@@ -104,6 +104,25 @@ function getDb(): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS idx_chat_threads_updated ON chat_threads(updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS chat_jobs (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      model_id TEXT,
+      fallback_from TEXT,
+      thoughts TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL DEFAULT '',
+      tool_calls_json TEXT,
+      audit_json TEXT,
+      error TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_chat_jobs_thread ON chat_jobs(thread_id, updated_at DESC);
   `);
   dbInstance = db;
   return db;
@@ -1062,5 +1081,119 @@ export function importFolioDbBackupSnapshot(snapshot: unknown): {
   }
 
   return { threadsRestored, archivedTurnsRestored, filesRestored };
+}
+
+export interface ChatJobRecord {
+  id: string;
+  threadId: string;
+  messageId: string;
+  status: 'running' | 'done' | 'error';
+  modelId?: string;
+  fallbackFrom?: string;
+  thoughts: string;
+  text: string;
+  toolCalls?: unknown[];
+  audit?: unknown;
+  error?: string;
+  durationMs: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+let lastJobPruneTime = 0;
+function pruneOldChatJobs() {
+  const now = Date.now();
+  if (now - lastJobPruneTime < 300_000) return;
+  lastJobPruneTime = now;
+  try {
+    const db = getDb();
+    const cutoff = now - 6 * 3600 * 1000;
+    db.prepare(`DELETE FROM chat_jobs WHERE status IN ('done', 'error') AND updated_at < ?`).run(cutoff);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function upsertChatJob(job: ChatJobRecord): void {
+  pruneOldChatJobs();
+  const db = getDb();
+  const now = Date.now();
+  const stmt = db.prepare(`
+    INSERT INTO chat_jobs (
+      id, thread_id, message_id, status, model_id, fallback_from,
+      thoughts, text, tool_calls_json, audit_json, error, duration_ms,
+      created_at, updated_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
+      ?, ?
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      status = excluded.status,
+      model_id = coalesce(excluded.model_id, chat_jobs.model_id),
+      fallback_from = coalesce(excluded.fallback_from, chat_jobs.fallback_from),
+      thoughts = excluded.thoughts,
+      text = excluded.text,
+      tool_calls_json = coalesce(excluded.tool_calls_json, chat_jobs.tool_calls_json),
+      audit_json = coalesce(excluded.audit_json, chat_jobs.audit_json),
+      error = excluded.error,
+      duration_ms = excluded.duration_ms,
+      updated_at = excluded.updated_at
+  `);
+
+  stmt.run(
+    job.id,
+    job.threadId || 'global',
+    job.messageId,
+    job.status,
+    job.modelId || null,
+    job.fallbackFrom || null,
+    job.thoughts || '',
+    job.text || '',
+    job.toolCalls ? JSON.stringify(job.toolCalls) : null,
+    job.audit ? JSON.stringify(job.audit) : null,
+    job.error || null,
+    Math.max(0, Math.floor(job.durationMs || 0)),
+    job.createdAt || now,
+    now
+  );
+}
+
+export function getChatJob(id: string): ChatJobRecord | null {
+  pruneOldChatJobs();
+  const db = getDb();
+  const row = db.prepare(`SELECT * FROM chat_jobs WHERE id = ?`).get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+
+  let toolCalls: unknown[] | undefined;
+  if (typeof row.tool_calls_json === 'string' && row.tool_calls_json) {
+    try {
+      toolCalls = JSON.parse(row.tool_calls_json) as unknown[];
+    } catch {}
+  }
+
+  let audit: unknown | undefined;
+  if (typeof row.audit_json === 'string' && row.audit_json) {
+    try {
+      audit = JSON.parse(row.audit_json) as unknown;
+    } catch {}
+  }
+
+  return {
+    id: String(row.id),
+    threadId: String(row.thread_id),
+    messageId: String(row.message_id),
+    status: row.status as 'running' | 'done' | 'error',
+    modelId: row.model_id ? String(row.model_id) : undefined,
+    fallbackFrom: row.fallback_from ? String(row.fallback_from) : undefined,
+    thoughts: String(row.thoughts || ''),
+    text: String(row.text || ''),
+    toolCalls,
+    audit,
+    error: row.error ? String(row.error) : undefined,
+    durationMs: Number(row.duration_ms || 0),
+    createdAt: Number(row.created_at || 0),
+    updatedAt: Number(row.updated_at || 0),
+  };
 }
 

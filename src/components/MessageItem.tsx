@@ -13,10 +13,12 @@ import {
   EyeOff,
   FileCode2,
   FileText,
+  Film,
   FolderPlus,
   FolderTree,
   Layers,
   Loader2,
+  Maximize2,
   MoreVertical,
   Pencil,
   Pin,
@@ -30,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import { ChatMessage } from '../types/chat';
+import { safeParseResponseJson } from '../utils/safeApi';
 import { VectorStopMotionSpec } from '../types/stopMotion';
 import { PixelArtSpec } from '../types/pixelArt';
 import { ThreeDSceneSpec } from '../types/threeD';
@@ -804,6 +807,45 @@ export const MessageItem: React.FC<MessageItemProps> = ({
   const [layerOpen, setLayerOpen] = useState(false);
   const [creatingFolders, setCreatingFolders] = useState(false);
   const [folderActionMessage, setFolderActionMessage] = useState<string | null>(null);
+  const [expandedVideo, setExpandedVideo] = useState<{
+    name: string;
+    src: string;
+    dbFileId?: string;
+    frameCount?: number;
+    durationSec?: number;
+  } | null>(null);
+  const [expandedVideoFrames, setExpandedVideoFrames] = useState<
+    Array<{ frameIndex: number; timestampSec: number; timestampLabel: string; url: string }>
+  >([]);
+  const [loadingExpandedFrames, setLoadingExpandedFrames] = useState(false);
+  const expandedVideoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    if (!expandedVideo?.dbFileId) {
+      setExpandedVideoFrames([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingExpandedFrames(true);
+    void fetch(`/api/db/files/${encodeURIComponent(expandedVideo.dbFileId)}/frames`)
+      .then((r) =>
+        safeParseResponseJson<{
+          ok?: boolean;
+          frames?: Array<{ frameIndex: number; timestampSec: number; timestampLabel: string; url: string }>;
+        }>(r)
+      )
+      .then((parsed) => {
+        if (cancelled || !parsed.ok || !parsed.data?.frames) return;
+        setExpandedVideoFrames(parsed.data.frames);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingExpandedFrames(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [expandedVideo?.dbFileId]);
 
   const layerReport = useMemo<HiddenLayerReport>(() => {
     if (isStreaming || !message.text || !message.text.trim()) {
@@ -960,27 +1002,63 @@ export const MessageItem: React.FC<MessageItemProps> = ({
               const mediaSrc = !att.isText ? att.previewUrl || dbContentUrl : undefined;
 
               if (isVideo && (mediaSrc || dbContentUrl)) {
+                const videoHref = mediaSrc || dbContentUrl || '';
                 return (
                   <div
                     key={att.id}
-                    className="overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2a2a2a] max-w-[320px]"
+                    className="overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-[#f4f4f4] dark:bg-[#2a2a2a] max-w-[340px]"
                   >
                     <video
-                      src={mediaSrc || dbContentUrl}
+                      src={videoHref}
                       controls
                       preload="metadata"
                       playsInline
-                      className={`max-h-52 w-full bg-black ${
+                      className={`max-h-56 w-full bg-black ${
                         message.censored ? 'blur-lg' : ''
                       }`}
                     />
                     <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
                       <span className="truncate font-medium">{att.name}</span>
-                      {att.videoFrameCount ? (
-                        <span className="shrink-0 font-mono text-[10px] text-sky-600 dark:text-sky-400">
-                          {att.videoFrameCount} frames
-                        </span>
-                      ) : null}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {(att.videoFrameCount || att.dbFileId) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedVideo({
+                                name: att.name,
+                                src: videoHref,
+                                dbFileId: att.dbFileId,
+                                frameCount: att.videoFrameCount,
+                                durationSec: att.videoDurationSec,
+                              })
+                            }
+                            title="Watch video & inspect extracted chronological frames"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20 font-mono text-[10px] transition-colors"
+                          >
+                            <Film className="w-3 h-3" />
+                            <span>
+                              {att.videoFrameCount ? `${att.videoFrameCount} frames` : 'Frames'}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedVideo({
+                              name: att.name,
+                              src: videoHref,
+                              dbFileId: att.dbFileId,
+                              frameCount: att.videoFrameCount,
+                              durationSec: att.videoDurationSec,
+                            })
+                          }
+                          aria-label={`Expand ${att.name}`}
+                          title="Expand video player"
+                          className="p-1 rounded-md text-neutral-500 hover:text-[#0d0d0d] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+                        >
+                          <Maximize2 className="w-3 h-3" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1174,6 +1252,86 @@ export const MessageItem: React.FC<MessageItemProps> = ({
             )}
             {message.pinned && message.censored && <span aria-hidden="true">·</span>}
             {message.censored && <span>Censored</span>}
+          </div>
+        )}
+
+        {expandedVideo && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+            onClick={() => setExpandedVideo(null)}
+          >
+            <div
+              className="w-full max-w-2xl rounded-2xl border border-white/15 bg-[#18191c] text-white shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-white/10">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold">{expandedVideo.name}</div>
+                  <div className="text-[11px] text-neutral-400">
+                    {expandedVideo.durationSec ? `${expandedVideo.durationSec.toFixed(1)}s` : ''}
+                    {expandedVideo.frameCount
+                      ? ` · ${expandedVideo.frameCount} chronological frames`
+                      : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setExpandedVideo(null)}
+                  aria-label="Close video player"
+                  className="p-1.5 rounded-lg text-neutral-400 hover:text-white hover:bg-white/10"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="bg-black">
+                <video
+                  ref={expandedVideoRef}
+                  src={expandedVideo.src}
+                  controls
+                  autoPlay
+                  playsInline
+                  className="w-full max-h-[60vh] mx-auto"
+                />
+              </div>
+
+              {(loadingExpandedFrames || expandedVideoFrames.length > 0) && (
+                <div className="px-4 py-3 border-t border-white/10 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-neutral-300">
+                    <span>
+                      Extracted Chronological Frames ({expandedVideoFrames.length}) — click to jump timestamp
+                    </span>
+                    {loadingExpandedFrames && <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />}
+                  </div>
+                  {expandedVideoFrames.length > 0 && (
+                    <div className="flex gap-2 overflow-x-auto pb-1 chat-scroll">
+                      {expandedVideoFrames.map((f) => (
+                        <button
+                          key={f.frameIndex}
+                          type="button"
+                          onClick={() => {
+                            if (expandedVideoRef.current) {
+                              expandedVideoRef.current.currentTime = f.timestampSec;
+                              void expandedVideoRef.current.play().catch(() => {});
+                            }
+                          }}
+                          className="shrink-0 group/fr rounded-lg overflow-hidden border border-white/15 hover:border-sky-400 bg-black text-left"
+                        >
+                          <img
+                            src={f.url}
+                            alt={`Frame ${f.timestampLabel}`}
+                            className="w-20 h-12 object-cover"
+                          />
+                          <div className="px-1.5 py-0.5 text-[10px] font-mono text-neutral-300 text-center">
+                            {f.timestampLabel}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </article>

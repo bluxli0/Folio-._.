@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import fs from 'fs';
@@ -36,6 +36,7 @@ import {
   archiveThreadTurns,
   deleteChatThread,
   exportFolioDbBackupSnapshot,
+  getChatJob,
   getStoredFileBinary,
   getStoredFileDiskPath,
   getStoredFileMeta,
@@ -50,6 +51,7 @@ import {
   saveStoredVideoFrames,
   searchArchivedMemory,
   storeFileInDb,
+  upsertChatJob,
   upsertChatThread,
   upsertChatThreadsBulk,
 } from './server/folioDb';
@@ -2941,8 +2943,56 @@ Write your substantive response strictly as clean, executable, well-commented co
   }
 }
 
+const activeChatJobs = new Map<string, {
+  status: 'running' | 'done' | 'error';
+  cancelled: boolean;
+}>();
+const cancelledChatJobs = new Set<string>();
+
+app.get('/api/chat/jobs/:jobId', (req: Request, res: Response) => {
+  const jobId = String(req.params.jobId || '').trim();
+  if (!jobId) {
+    res.status(400).json({ ok: false, error: 'jobId is required.' });
+    return;
+  }
+  const job = getChatJob(jobId);
+  if (!job) {
+    res.status(404).json({ ok: false, error: 'Chat job not found.' });
+    return;
+  }
+  res.json({ ok: true, job });
+});
+
+app.post('/api/chat/jobs/:jobId/cancel', (req: Request, res: Response) => {
+  const jobId = String(req.params.jobId || '').trim();
+  if (jobId) {
+    cancelledChatJobs.add(jobId);
+    const active = activeChatJobs.get(jobId);
+    if (active) active.cancelled = true;
+    const existing = getChatJob(jobId);
+    if (existing && existing.status === 'running') {
+      upsertChatJob({
+        id: jobId,
+        threadId: existing.threadId,
+        messageId: existing.messageId,
+        status: 'done',
+        modelId: existing.modelId,
+        fallbackFrom: existing.fallbackFrom,
+        thoughts: existing.thoughts,
+        text: existing.text || '(Stopped by user)',
+        toolCalls: existing.toolCalls,
+        audit: existing.audit,
+        durationMs: existing.durationMs,
+      });
+    }
+  }
+  res.json({ ok: true });
+});
+
 app.post('/api/chat/stream', async (req: Request, res: Response) => {
   const {
+    jobId: rawJobId,
+    assistantMessageId: rawMsgId,
     threadId,
     messages,
     modelId,
@@ -2961,6 +3011,8 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     semanticEngineEnabled,
     metaScriptingEnabled,
   } = req.body as {
+    jobId?: string;
+    assistantMessageId?: string;
     threadId?: string;
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
@@ -3009,7 +3061,150 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
     clearInterval(heartbeatTimer);
   });
 
+  const jobId = typeof rawJobId === 'string' && rawJobId.trim() ? rawJobId.trim().slice(0, 120) : null;
+  const msgId = typeof rawMsgId === 'string' && rawMsgId.trim() ? rawMsgId.trim().slice(0, 120) : jobId || 'msg';
+
+  // If this resumable job already finished or is actively running on the server, attach/replay instead of restarting!
+  if (jobId && !isIncognito) {
+    const prevJob = getChatJob(jobId);
+    if (prevJob && prevJob.status === 'done' && prevJob.text) {
+      if (prevJob.modelId) {
+        res.write(`data: ${JSON.stringify({ type: 'meta', modelId: prevJob.modelId, ...(prevJob.fallbackFrom ? { fallbackFrom: prevJob.fallbackFrom } : {}) })}\n\n`);
+      }
+      if (prevJob.thoughts) {
+        res.write(`data: ${JSON.stringify({ type: 'thought', text: prevJob.thoughts })}\n\n`);
+      }
+      res.write(`data: ${JSON.stringify({ type: 'chunk', text: prevJob.text })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'done', durationMs: prevJob.durationMs })}\n\n`);
+      clearInterval(heartbeatTimer);
+      res.end();
+      return;
+    }
+
+    if (activeChatJobs.has(jobId)) {
+      let sentThoughtsLen = 0;
+      let sentTextLen = 0;
+      let sentMeta = false;
+      while (!clientClosed && !res.writableEnded) {
+        const snap = getChatJob(jobId);
+        if (!snap) break;
+        if (!sentMeta && snap.modelId) {
+          sentMeta = true;
+          res.write(`data: ${JSON.stringify({ type: 'meta', modelId: snap.modelId, ...(snap.fallbackFrom ? { fallbackFrom: snap.fallbackFrom } : {}) })}\n\n`);
+        }
+        if (snap.thoughts.length > sentThoughtsLen) {
+          const delta = snap.thoughts.slice(sentThoughtsLen);
+          sentThoughtsLen = snap.thoughts.length;
+          res.write(`data: ${JSON.stringify({ type: 'thought', text: delta })}\n\n`);
+        }
+        if (snap.text.length > sentTextLen) {
+          const delta = snap.text.slice(sentTextLen);
+          sentTextLen = snap.text.length;
+          res.write(`data: ${JSON.stringify({ type: 'chunk', text: delta })}\n\n`);
+        }
+        if (snap.status === 'done') {
+          res.write(`data: ${JSON.stringify({ type: 'done', durationMs: snap.durationMs })}\n\n`);
+          break;
+        }
+        if (snap.status === 'error') {
+          res.write(`data: ${JSON.stringify({ type: 'error', message: snap.error || 'Failed to generate response.' })}\n\n`);
+          break;
+        }
+        if (!activeChatJobs.has(jobId)) break;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded) res.end();
+      return;
+    }
+  }
+
+  let jobModelId: string | undefined = modelId;
+  let jobFallbackFrom: string | undefined;
+  let jobThoughts = '';
+  let jobText = '';
+  let jobAudit: unknown;
+  let jobError: string | undefined;
+  let jobDurationMs = 0;
+  const jobToolCalls: Array<{
+    id: string;
+    name: string;
+    args: Record<string, unknown>;
+    status: 'running' | 'done' | 'error';
+    result?: unknown;
+    durationMs?: number;
+  }> = [];
+  let lastJobPersistAt = 0;
+
+  const persistJobSnapshot = (status: 'running' | 'done' | 'error', force = false) => {
+    if (!jobId || isIncognito) return;
+    const now = Date.now();
+    if (!force && now - lastJobPersistAt < 350) return;
+    lastJobPersistAt = now;
+    try {
+      upsertChatJob({
+        id: jobId,
+        threadId: threadId || 'global',
+        messageId: msgId,
+        status,
+        modelId: jobModelId,
+        fallbackFrom: jobFallbackFrom,
+        thoughts: jobThoughts,
+        text: jobText,
+        toolCalls: jobToolCalls.length > 0 ? jobToolCalls : undefined,
+        audit: jobAudit,
+        error: jobError,
+        durationMs: jobDurationMs,
+      });
+    } catch {
+      // Non-fatal job snapshot failure
+    }
+  };
+
+  if (jobId && !isIncognito) {
+    cancelledChatJobs.delete(jobId);
+    activeChatJobs.set(jobId, { status: 'running', cancelled: false });
+    persistJobSnapshot('running', true);
+  }
+
   const sendEvent = (payload: Record<string, unknown>) => {
+    if (jobId && !isIncognito) {
+      if (payload.type === 'meta') {
+        if (typeof payload.modelId === 'string') jobModelId = payload.modelId;
+        if (typeof payload.fallbackFrom === 'string') jobFallbackFrom = payload.fallbackFrom;
+      } else if (payload.type === 'thought' && typeof payload.text === 'string') {
+        jobThoughts += payload.text;
+      } else if (payload.type === 'chunk' && typeof payload.text === 'string') {
+        jobText += payload.text;
+      } else if (payload.type === 'audit') {
+        jobAudit = payload.audit;
+      } else if (payload.type === 'tool_call' && typeof payload.name === 'string') {
+        jobToolCalls.push({
+          id: String(payload.id || crypto.randomUUID()),
+          name: payload.name,
+          args: (payload.args as Record<string, unknown>) || {},
+          status: 'running',
+        });
+      } else if (payload.type === 'tool_result' && typeof payload.name === 'string') {
+        const match =
+          jobToolCalls.find((tc) => tc.id === payload.id) ||
+          [...jobToolCalls].reverse().find((tc) => tc.name === payload.name && tc.status === 'running');
+        if (match) {
+          match.status = payload.ok === false ? 'error' : 'done';
+          match.result = payload.result;
+          match.durationMs = typeof payload.durationMs === 'number' ? payload.durationMs : undefined;
+        }
+      } else if (payload.type === 'done') {
+        if (typeof payload.durationMs === 'number') jobDurationMs = payload.durationMs;
+      } else if (payload.type === 'error' && typeof payload.message === 'string') {
+        jobError = payload.message;
+      }
+      persistJobSnapshot(
+        payload.type === 'done' ? 'done' : payload.type === 'error' ? 'error' : 'running',
+        payload.type === 'done' || payload.type === 'error' || payload.type === 'meta'
+      );
+    }
+
     if (!clientClosed && !res.writableEnded) {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     }
@@ -3035,13 +3230,25 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
       entropicAuditorEnabled,
       semanticEngineEnabled,
       metaScriptingEnabled,
-      isClientClosed: () => clientClosed,
+      // When resumable jobId is active (non-incognito), keep generating in background even if mobile/browser exits,
+      // unless explicitly cancelled via /api/chat/jobs/:jobId/cancel!
+      isClientClosed: () => (jobId && !isIncognito ? cancelledChatJobs.has(jobId) : clientClosed),
       onEvent: sendEvent,
     });
+    if (jobId && !isIncognito) {
+      const active = activeChatJobs.get(jobId);
+      if (active) active.status = jobError && !jobText ? 'error' : 'done';
+      persistJobSnapshot(jobError && !jobText ? 'error' : 'done', true);
+    }
   } catch (err) {
     const { message } = formatErrorMessage(err);
+    jobError = message;
+    persistJobSnapshot('error', true);
     sendEvent({ type: 'error', message });
   } finally {
+    if (jobId) {
+      activeChatJobs.delete(jobId);
+    }
     clearInterval(heartbeatTimer);
     if (!res.writableEnded) {
       res.end();
@@ -3051,6 +3258,7 @@ app.post('/api/chat/stream', async (req: Request, res: Response) => {
 
 app.post('/api/chat/complete', async (req: Request, res: Response) => {
   const {
+    jobId: rawJobId,
     threadId,
     messages,
     modelId,
@@ -3069,6 +3277,7 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
     semanticEngineEnabled,
     metaScriptingEnabled,
   } = req.body as {
+    jobId?: string;
     threadId?: string;
     messages?: IncomingMessage[];
     modelId?: ModelChoiceId;
@@ -3097,6 +3306,27 @@ app.post('/api/chat/complete', async (req: Request, res: Response) => {
   res.on('close', () => {
     if (!res.writableFinished) clientClosed = true;
   });
+
+  const jobId = typeof rawJobId === 'string' && rawJobId.trim() ? rawJobId.trim().slice(0, 120) : null;
+  if (jobId && !isIncognito) {
+    while (!clientClosed && activeChatJobs.has(jobId)) {
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    const existingJob = getChatJob(jobId);
+    if (existingJob && existingJob.status === 'done' && existingJob.text) {
+      res.json({
+        ok: true,
+        modelId: existingJob.modelId,
+        fallbackFrom: existingJob.fallbackFrom,
+        text: existingJob.text,
+        thoughts: existingJob.thoughts || undefined,
+        toolCalls: existingJob.toolCalls,
+        audit: existingJob.audit,
+        durationMs: existingJob.durationMs,
+      });
+      return;
+    }
+  }
 
   let resolvedModelId: ModelChoiceId | undefined = modelId;
   let fallbackFrom: ModelChoiceId | undefined;
@@ -5152,23 +5382,12 @@ async function extractVideoFramesFromStoredFile(
       const defaultTargetCount =
         span <= 0
           ? 1
-          : span <= 12
-          ? Math.max(4, Math.min(12, Math.ceil(span)))
+          : span <= 10
+          ? Math.max(4, Math.ceil(span))
           : span <= 60
-          ? 14
-          : 16;
-      const targetFrames = Math.max(1, Math.min(20, opts.maxFrames ?? defaultTargetCount));
-
-      const timestamps: number[] = [];
-      if (span <= 0.15 || targetFrames === 1) {
-        timestamps.push(startSec);
-      } else {
-        const usableEnd = startSec + span * 0.97;
-        for (let i = 0; i < targetFrames; i += 1) {
-          const t = startSec + ((usableEnd - startSec) * i) / Math.max(1, targetFrames - 1);
-          timestamps.push(Number(t.toFixed(2)));
-        }
-      }
+          ? Math.max(12, Math.min(30, Math.round(span * 0.5)))
+          : Math.max(24, Math.min(60, Math.round(span / 4))); // 45 frames for a 180s (3-min) video!
+      const targetFrames = Math.max(1, Math.min(60, opts.maxFrames ?? defaultTargetCount));
 
       const extracted: Array<{
         frameIndex: number;
@@ -5180,35 +5399,92 @@ async function extractVideoFramesFromStoredFile(
         frameData: Buffer;
       }> = [];
 
-      for (let idx = 0; idx < timestamps.length; idx += 1) {
-        const ts = timestamps[idx];
-        const outPath = path.join(tempDir, `frame_${String(idx).padStart(3, '0')}.jpg`);
+      // FAST SINGLE-PASS EXTRACTION: Single ffmpeg process uses fps filter to stream frames
+      const outPattern = path.join(tempDir, 'frame_%03d.jpg');
+      const calcSpan = span > 0.5 ? span : durationSec > 0.5 ? durationSec : 1;
+      const fps = Math.max(0.01, Number((targetFrames / calcSpan).toFixed(4)));
+
+      try {
+        const singlePassArgs: string[] = ['-y'];
+        if (startSec > 0) {
+          singlePassArgs.push('-ss', startSec.toFixed(2));
+        }
+        if (span > 0) {
+          singlePassArgs.push('-t', span.toFixed(2));
+        }
+        singlePassArgs.push(
+          '-i',
+          videoPath,
+          '-threads',
+          '2',
+          '-vf',
+          `fps=${fps},scale='min(512,iw)':-2`,
+          '-frames:v',
+          String(targetFrames),
+          '-q:v',
+          '6',
+          outPattern
+        );
+        await runExecFileAsync('ffmpeg', singlePassArgs, 25_000);
+
+        const files = (await fs.promises.readdir(tempDir))
+          .filter((f) => /^frame_\d+\.jpg$/.test(f))
+          .sort();
+
+        const usableEnd = startSec + (span > 0 ? span * 0.98 : 0);
+        for (let idx = 0; idx < files.length && idx < targetFrames; idx += 1) {
+          const filePath = path.join(tempDir, files[idx]);
+          const buf = await fs.promises.readFile(filePath);
+          if (buf.length > 0) {
+            const t =
+              files.length <= 1
+                ? startSec
+                : startSec + ((usableEnd - startSec) * idx) / Math.max(1, files.length - 1);
+            const ts = Number(t.toFixed(2));
+            extracted.push({
+              frameIndex: idx,
+              timestampSec: ts,
+              timestampLabel: formatVideoTimestamp(ts),
+              width,
+              height,
+              mimeType: 'image/jpeg',
+              frameData: buf,
+            });
+          }
+        }
+      } catch {
+        // Fallback: single frame at startSec if fps filter fails on obscure codecs
+      }
+
+      // Fallback: if single-pass produced 0 frames, grab at least 1 keyframe
+      if (extracted.length === 0) {
+        const fallbackPath = path.join(tempDir, 'frame_fallback.jpg');
         try {
           await runExecFileAsync(
             'ffmpeg',
             [
               '-y',
               '-ss',
-              ts.toFixed(2),
+              startSec.toFixed(2),
               '-i',
               videoPath,
               '-frames:v',
               '1',
               '-vf',
-              "scale='min(640,iw)':-2",
+              "scale='min(512,iw)':-2",
               '-q:v',
-              '5',
-              outPath,
+              '6',
+              fallbackPath,
             ],
-            20_000
+            10_000
           );
-          if (fs.existsSync(outPath)) {
-            const buf = await fs.promises.readFile(outPath);
+          if (fs.existsSync(fallbackPath)) {
+            const buf = await fs.promises.readFile(fallbackPath);
             if (buf.length > 0) {
               extracted.push({
-                frameIndex: idx,
-                timestampSec: ts,
-                timestampLabel: formatVideoTimestamp(ts),
+                frameIndex: 0,
+                timestampSec: startSec,
+                timestampLabel: formatVideoTimestamp(startSec),
                 width,
                 height,
                 mimeType: 'image/jpeg',
@@ -5217,7 +5493,7 @@ async function extractVideoFramesFromStoredFile(
             }
           }
         } catch {
-          // Skip individual unreadable seek point
+          // No frames could be decoded
         }
       }
 
@@ -5515,6 +5791,27 @@ app.get('/api/db/files/:id', (req: Request, res: Response) => {
     return;
   }
   res.json({ ok: true, file: meta });
+});
+
+app.get('/api/db/files/:id/status', (req: Request, res: Response) => {
+  const fileId = String(req.params.id || '');
+  const meta = getStoredFileMeta(fileId);
+  if (!meta) {
+    res.status(404).json({ ok: false, error: 'Stored file not found.' });
+    return;
+  }
+  const cached = getStoredVideoFrames(fileId);
+  const inFlight = inFlightVideoExtractions.has(fileId);
+  const lastTs = cached.length > 0 ? cached[cached.length - 1].timestampSec : 0;
+  res.json({
+    ok: true,
+    fileId,
+    status: cached.length > 0 ? 'ready' : inFlight ? 'extracting' : 'pending',
+    frameCount: cached.length,
+    durationSec: lastTs,
+    width: cached[0]?.width || 0,
+    height: cached[0]?.height || 0,
+  });
 });
 
 app.get('/api/db/files/:id/frames', async (req: Request, res: Response) => {
@@ -13759,6 +14056,21 @@ function startCodespaceBridgeServer() {
 }
 
 async function startServer() {
+  // Prevent any unmatched or failing /api/* request from falling into Vite middlewares (which return <!doctype html>)
+  app.use('/api', (req: Request, res: Response) => {
+    res.status(404).json({ ok: false, error: `API route not found: ${req.method} ${req.originalUrl || req.url}` });
+  });
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const status =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : 'Unexpected server API error.';
+    if (!res.headersSent) {
+      res.status(status).json({ ok: false, error: message });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

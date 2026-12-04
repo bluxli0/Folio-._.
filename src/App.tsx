@@ -7,6 +7,7 @@ import {
   ChatMessage,
   ConversationThread,
   CustomFunctionToolDef,
+  EntropicAuditReport,
   FontPresetId,
   InstructionProfile,
   ModelChoiceId,
@@ -75,6 +76,7 @@ import { parsePixelArtCode } from './utils/pixelArtParser';
 import { HybridEngineKind, parseHybridCode } from './utils/hybridEngines';
 import { parseEvoCode } from './utils/evoEngine';
 import { FONT_PRESETS, extractChatHeadings } from './utils/textFormatting';
+import { safeParseResponseJson } from './utils/safeApi';
 
 const STORAGE_KEY = 'folio-threads-v1';
 const THEME_KEY = 'folio-theme';
@@ -83,7 +85,47 @@ const FONT_PRESET_KEY = 'folio-font-preset-v1';
 const DEFAULT_PURE_CODE_KEY = 'folio-default-pure-code-v1';
 const LOCAL_INSTRUCTIONS_KEY = 'folio-saved-instructions-v1';
 const LOCAL_TOOLS_KEY = 'folio-custom-tools-v1';
+const ACTIVE_CHAT_JOBS_KEY = 'folio-active-chat-jobs-v1';
 const DEFAULT_SYSTEM_INSTRUCTION = SYSTEM_PRESETS[0].instruction;
+
+interface StoredActiveChatJob {
+  jobId: string;
+  threadId: string;
+  assistantMessageId: string;
+  createdAt: number;
+}
+
+function loadActiveChatJobs(): StoredActiveChatJob[] {
+  try {
+    const raw = localStorage.getItem(ACTIVE_CHAT_JOBS_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw) as StoredActiveChatJob[];
+    if (!Array.isArray(list)) return [];
+    const cutoff = Date.now() - 1000 * 60 * 60; // 1 hour cutoff
+    return list.filter((j) => j && typeof j.jobId === 'string' && j.createdAt > cutoff);
+  } catch {
+    return [];
+  }
+}
+
+function recordActiveChatJob(job: StoredActiveChatJob) {
+  try {
+    const current = loadActiveChatJobs().filter((j) => j.jobId !== job.jobId);
+    current.push(job);
+    localStorage.setItem(ACTIVE_CHAT_JOBS_KEY, JSON.stringify(current.slice(-10)));
+  } catch {
+    // Ignore storage quota
+  }
+}
+
+function removeActiveChatJob(jobId: string) {
+  try {
+    const updated = loadActiveChatJobs().filter((j) => j.jobId !== jobId);
+    localStorage.setItem(ACTIVE_CHAT_JOBS_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota
+  }
+}
 
 const STARTER_PREVIEW_CODE = `<div style="max-width:420px;margin:24px auto;padding:24px;border-radius:16px;border:1px solid rgba(128,128,128,0.22);font-family:system-ui,sans-serif;">
   <h2 style="margin:0 0 8px;font-size:18px;">Universal Code Preview</h2>
@@ -509,10 +551,15 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     void fetch('/api/db/threads')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((json: { ok?: boolean; threads?: Array<Partial<ConversationThread> & Record<string, unknown>> } | null) => {
-        if (cancelled || !json?.ok || !Array.isArray(json.threads) || json.threads.length === 0) return;
-        const normalized = json.threads.map((raw) => normalizeThread(raw));
+      .then((r) =>
+        safeParseResponseJson<{
+          ok?: boolean;
+          threads?: Array<Partial<ConversationThread> & Record<string, unknown>>;
+        }>(r)
+      )
+      .then((res) => {
+        if (cancelled || !res.ok || !Array.isArray(res.data?.threads) || res.data.threads.length === 0) return;
+        const normalized = res.data.threads.map((raw) => normalizeThread(raw));
         setThreads((prev) => {
           const merged = mergeNormalizedThreads(prev, normalized, streamingThreadIdRef.current, deletedThreadIdsRef.current);
           if (merged.length > 0) {
@@ -530,6 +577,142 @@ export default function App() {
       .catch(() => {});
     return () => {
       cancelled = true;
+    };
+  }, []);
+
+  // Resume unfinished chat jobs if user exited/reloaded while the model was still deciding
+  useEffect(() => {
+    let cancelled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const checkAndResumeJobs = async () => {
+      const activeJobs = loadActiveChatJobs();
+      if (activeJobs.length === 0) return;
+
+      for (const item of activeJobs) {
+        if (cancelled) break;
+        try {
+          const res = await fetch(`/api/chat/jobs/${encodeURIComponent(item.jobId)}`);
+          const parsed = await safeParseResponseJson<{
+            ok?: boolean;
+            job?: {
+              status: 'running' | 'done' | 'error';
+              modelId?: ModelChoiceId;
+              fallbackFrom?: ModelChoiceId;
+              thoughts?: string;
+              text?: string;
+              toolCalls?: ToolCallRecord[];
+              audit?: EntropicAuditReport;
+              error?: string;
+              durationMs?: number;
+            };
+          }>(res);
+
+          if (!parsed.ok || !parsed.data?.job) {
+            if (res.status === 404) {
+              removeActiveChatJob(item.jobId);
+            }
+            continue;
+          }
+
+          const job = parsed.data.job;
+          if (job.status === 'done') {
+            removeActiveChatJob(item.jobId);
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === item.threadId
+                  ? {
+                      ...t,
+                      updatedAt: Date.now(),
+                      messages: t.messages.map((m) =>
+                        m.id === item.assistantMessageId
+                          ? {
+                              ...m,
+                              modelId: job.modelId || m.modelId,
+                              fallbackFrom: job.fallbackFrom,
+                              text: job.text || m.text,
+                              thoughts: job.thoughts !== undefined ? job.thoughts : m.thoughts,
+                              toolCalls: job.toolCalls || m.toolCalls,
+                              audit: job.audit || m.audit,
+                              durationMs: job.durationMs || m.durationMs,
+                              error: undefined,
+                            }
+                          : m
+                      ),
+                    }
+                  : t
+              )
+            );
+          } else if (job.status === 'error') {
+            removeActiveChatJob(item.jobId);
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === item.threadId
+                  ? {
+                      ...t,
+                      updatedAt: Date.now(),
+                      messages: t.messages.map((m) =>
+                        m.id === item.assistantMessageId
+                          ? {
+                              ...m,
+                              error: job.error || 'Failed to complete generation.',
+                              durationMs: job.durationMs || m.durationMs,
+                            }
+                          : m
+                      ),
+                    }
+                  : t
+              )
+            );
+          } else if (job.status === 'running') {
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === item.threadId
+                  ? {
+                      ...t,
+                      messages: t.messages.map((m) =>
+                        m.id === item.assistantMessageId
+                          ? {
+                              ...m,
+                              modelId: job.modelId || m.modelId,
+                              fallbackFrom: job.fallbackFrom,
+                              text: job.text || m.text,
+                              thoughts: job.thoughts !== undefined ? job.thoughts : m.thoughts,
+                              toolCalls: job.toolCalls || m.toolCalls,
+                            }
+                          : m
+                      ),
+                    }
+                  : t
+              )
+            );
+          }
+        } catch {
+          // Soft failure
+        }
+      }
+    };
+
+    void checkAndResumeJobs();
+    pollTimer = setInterval(() => {
+      if (loadActiveChatJobs().length > 0) {
+        void checkAndResumeJobs();
+      }
+    }, 1200);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAndResumeJobs();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleVisibility);
     };
   }, []);
 
@@ -776,12 +959,12 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt: firstPrompt }),
         });
-        if (!res.ok) return;
-        const data = (await res.json()) as { title?: string };
-        if (data.title) {
+        const parsed = await safeParseResponseJson<{ title?: string }>(res);
+        if (!parsed.ok || !parsed.data) return;
+        if (parsed.data.title) {
           updateThread(threadId, (t) =>
             t.title === 'New chat' || t.title === 'New conversation'
-              ? { ...t, title: data.title! }
+              ? { ...t, title: parsed.data!.title! }
               : t
           );
         }
@@ -821,7 +1004,7 @@ export default function App() {
         const rawJson = line.slice(6).trim();
         if (!rawJson) return;
 
-        const event = JSON.parse(rawJson) as {
+        let event: {
           type: 'ping' | 'meta' | 'chunk' | 'thought' | 'tool_call' | 'tool_result' | 'memory_archived' | 'done' | 'error';
           modelId?: ModelChoiceId;
           fallbackFrom?: ModelChoiceId;
@@ -840,6 +1023,16 @@ export default function App() {
           keywords?: string;
           tokenEstimate?: number;
         };
+
+        try {
+          event = JSON.parse(rawJson);
+        } catch {
+          if (/^<!doctype\b|^<html\b|^</i.test(rawJson)) {
+            receivedError = true;
+            throw new Error('Server returned HTML instead of a valid JSON stream.');
+          }
+          return;
+        }
 
         if (event.type === 'ping') {
           return;
@@ -1030,6 +1223,8 @@ export default function App() {
 
         const enabledCustomTools = customTools.filter((t) => t.enabled);
         const requestPayload = {
+          jobId: assistantMessageId,
+          assistantMessageId,
           threadId,
           messages: payloadMessages,
           modelId,
@@ -1052,6 +1247,15 @@ export default function App() {
         };
         const requestBody = JSON.stringify(requestPayload);
 
+        if (!currentThread?.incognito) {
+          recordActiveChatJob({
+            jobId: assistantMessageId,
+            threadId,
+            assistantMessageId,
+            createdAt: Date.now(),
+          });
+        }
+
         const isTransientNetworkError = (err: unknown): boolean => {
           if (err instanceof DOMException && err.name === 'AbortError') return false;
           if (err instanceof TypeError) return true;
@@ -1073,17 +1277,7 @@ export default function App() {
             body: JSON.stringify({ ...requestPayload, autoFallback: true }),
             signal: controller.signal,
           });
-          if (!completeRes.ok) {
-            let errMsg = `Fallback request failed (${completeRes.status})`;
-            try {
-              const errJson = (await completeRes.json()) as { error?: string };
-              if (errJson.error) errMsg = errJson.error;
-            } catch {
-              // Keep HTTP status message
-            }
-            throw new Error(errMsg);
-          }
-          const data = (await completeRes.json()) as {
+          const parsed = await safeParseResponseJson<{
             ok?: boolean;
             modelId?: ModelChoiceId;
             fallbackFrom?: ModelChoiceId;
@@ -1092,7 +1286,11 @@ export default function App() {
             toolCalls?: ToolCallRecord[];
             durationMs?: number;
             error?: string;
-          };
+          }>(completeRes);
+          if (!parsed.ok || !parsed.data) {
+            throw new Error(parsed.error || `Fallback request failed (${completeRes.status})`);
+          }
+          const data = parsed.data;
           if (!data.text) {
             throw new Error(data.error || 'The server returned an empty response.');
           }
@@ -1133,13 +1331,8 @@ export default function App() {
             });
 
             if (!response.ok || !response.body) {
-              let errMsg = `Request failed (${response.status})`;
-              try {
-                const errJson = (await response.json()) as { error?: string };
-                if (errJson.error) errMsg = errJson.error;
-              } catch {
-                // Keep HTTP status message
-              }
+              const errParsed = await safeParseResponseJson<{ error?: string }>(response);
+              const errMsg = errParsed.error || `Request failed (${response.status})`;
               throw new Error(errMsg);
             }
 
@@ -1262,6 +1455,7 @@ export default function App() {
         }));
         return { text: accumulatedText, durationMs: finalDurationMs };
       } finally {
+        removeActiveChatJob(assistantMessageId);
         setStreamingThreadId((prev) => (prev === threadId ? null : prev));
         setStreamingMessageId((prev) => (prev === assistantMessageId ? null : prev));
         if (abortControllerRef.current === controller) {
@@ -1300,16 +1494,17 @@ export default function App() {
           }),
           signal: controller.signal,
         });
-        const data = (await res.json()) as {
+        const parsed = await safeParseResponseJson<{
           images?: ChatImageResult[];
           text?: string;
           modelId?: ModelChoiceId;
           durationMs?: number;
           error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.error || 'Image generation failed.');
+        }>(res);
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Image generation failed.');
         }
+        const data = parsed.data;
         const finalDuration =
           typeof data.durationMs === 'number'
             ? data.durationMs
@@ -1625,7 +1820,12 @@ export default function App() {
 
   const handleStopStreaming = useCallback(() => {
     abortControllerRef.current?.abort();
-  }, []);
+    if (streamingMessageId) {
+      const jobId = streamingMessageId;
+      removeActiveChatJob(jobId);
+      void fetch(`/api/chat/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(() => {});
+    }
+  }, [streamingMessageId]);
 
   const handleEditAndResend = useCallback(
     (messageId: string, newText: string) => {
